@@ -1,0 +1,38 @@
+services:
+  finance:
+    build: .
+    container_name: myfinance
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${PORT:-8085}:8085"
+    volumes:
+      - ./data:/data
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8085
+      - DB_PATH=/data/finance.db
+      - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
+      - APP_PASSWORD=${APP_PASSWORD:-}
+      - ALLOW_REGISTRATION=${ALLOW_REGISTRATION:-1}
+      - MAX_USERS=${MAX_USERS:-100}
+      - DEFAULT_CURRENCY=${DEFAULT_CURRENCY:-USD}
+      - TRUST_PROXY=${TRUST_PROXY:-0}
+      - TZ=${TZ:-UTC}
+
+  zrok:
+    image: openziti/zrok
+    container_name: zrok_finance_tunnel
+    profiles: ["zrok"]
+    restart: unless-stopped
+    # Note: network_mode: host works on Linux hosts; on Docker Desktop (Windows/macOS),
+    # use bridge networking and target http://finance:8085 instead.
+    network_mode: host
+    depends_on:
+      - finance
+    volumes:
+      - zrok_data:/home/ziggy/.zrok
+    command: ["share", "reserved", "${ZROK_TOKEN}", "--headless"]
+
+volumes:
+  zrok_data:
+    external: true

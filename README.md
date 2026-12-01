@@ -1,0 +1,90 @@
+# myfinance — Personal Finance & Wealth Planner
+
+A zero-dependency, multi-user, multi-currency self-hosted Personal Finance web application built with **Python 3.13 + SQLite + vanilla HTML/CSS/SVG** in a Classic Windows 95 desktop UI.
+
+## Features
+- **Exact Fixed-Point Precision**: Stores all monetary amounts internally as exact integer milli-units (`1 major unit = 1000 units`), supporting 0-decimal (`JPY`, `KRW`), 2-decimal (`USD`, `EUR`, `GBP`, ...), and 3-decimal (`JOD`, `KWD`, `BHD`, `OMR`) currencies with zero floating-point drift.
+- **Multi-User Isolation**: Every user signs in to an isolated per-user SQLite database (`users/<username>.db`) managed through a central `users.db` registry, with first-run web setup or optional `APP_PASSWORD` bootstrap.
+- **Overview & Interactive SVG Charts**: Income vs. expenses bar chart, category spending donut, budget utilization bars, net savings trend line, and featured goal progress.
+- **Transaction Ledger**: Track expenses, income, and account-to-account transfers with live keyword auto-categorization, filtering, account reconciliation, and CSV/JSON export.
+- **Flexible Monthly Budgets**: Set default templates or month-specific category overrides with 80% warning and 100% exceeded alerts, plus one-click syncing from recurring bills.
+- **Goals & Debts**: Track goal targets, monthly contributions, completion ETAs, and active/deferred/paid debts with payment logging.
+- **Monthly Financial Analyst**: Month-over-month spending comparisons, savings rate tracking, actionable recommendations, and downloadable Markdown reports.
+- **Automation & Sample Data**: Idempotent recurring monthly posting, custom auto-categorization rules, full JSON backup/restore, and an optional sample demo dataset for new users.
+
+---
+
+## 1. Quick Start (Local Python)
+
+Requires **Python 3.11+** (tested on Python 3.13) with **zero external packages**:
+
+```bash
+python3 app.py
+```
+
+Open `http://127.0.0.1:8085` in your browser. On first launch, create your administrator account in the setup dialog (you can optionally pre-load sample demo data to explore charts right away).
+
+---
+
+## 2. Run with Docker Compose
+
+Copy `.env.example` to `.env`, review the settings, and start the container:
+
+```bash
+cp .env.example .env
+docker compose up -d --build
+```
+
+The service binds to `127.0.0.1:8085` by default and persists SQLite databases under `./data/`.
+
+---
+
+## 3. Environment Variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `HOST` | `0.0.0.0` | Bind address inside the container/process |
+| `PORT` | `8085` | HTTP listening port |
+| `DB_PATH` | `./data/finance.db` | Primary admin SQLite database path (`/data/finance.db` in Docker) |
+| `ADMIN_USERNAME` | `admin` | Username used when bootstrapping with `APP_PASSWORD` |
+| `APP_PASSWORD` | *(empty)* | Optional initial admin password (min 8 chars). Leave empty for first-run web setup |
+| `ALLOW_REGISTRATION` | `1` | `1` allows public self-registration; `0` restricts user creation to admins |
+| `MAX_USERS` | `100` | Maximum number of registered users (`0` = unlimited) |
+| `DEFAULT_CURRENCY` | `USD` | Default ISO currency code for newly created ledgers |
+| `TRUST_PROXY` | `0` | Set to `1` only behind a trusted reverse proxy setting `X-Forwarded-For` and `X-Forwarded-Proto` |
+| `TZ` | `UTC` | Container timezone for dates and monthly rollups |
+| `ZROK_TOKEN` | *(empty)* | Reserved `zrok` share token when using `docker compose --profile zrok` |
+
+---
+
+## 4. Exposing Online Safely
+
+When sharing an instance online:
+1. Run behind an HTTPS-terminating reverse proxy (Caddy, Nginx, Cloudflare Tunnel, or `zrok`) and set `TRUST_PROXY=1` so `Secure` session cookies and client IP rate limiting work accurately.
+2. Decide whether public signups should be open (`ALLOW_REGISTRATION=1`, bounded by `MAX_USERS`) or invite-only (`ALLOW_REGISTRATION=0`).
+3. If using Docker `openziti/zrok`:
+   ```bash
+   docker run --rm -v zrok_data:/home/ziggy/.zrok openziti/zrok \
+     reserve public http://127.0.0.1:8085
+   ```
+   Put the generated token into `.env` as `ZROK_TOKEN=...`, set `TRUST_PROXY=1`, and run:
+   ```bash
+   docker compose --profile zrok up -d --build
+   ```
+
+---
+
+## 5. Security Architecture
+
+- **Password Hashing**: PBKDF2-HMAC-SHA256 (`200,000` iterations, 16-byte random salt) with constant-time comparison and dummy verification on unknown usernames.
+- **Session Management**: `HttpOnly`, `SameSite=Lax` (and `Secure` over HTTPS) HMAC-SHA256 signed tokens with per-user `token_version` revocation on logout and password change.
+- **Rate Limiting & CSRF**: IP-window rate limiting on login, setup, registration, and password updates, plus `Origin`/`Referer` verification on mutating requests.
+- **Security Headers & Export Safety**: Strict `Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Permissions-Policy`, and CSV formula-injection neutralization.
+
+---
+
+## 6. Run Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```

@@ -1,0 +1,569 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>myfinance — Personal Finance &amp; Wealth Planner</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23008080'/%3E%3Crect x='3' y='3' width='26' height='26' fill='%23c0c0c0' stroke='%23000' stroke-width='2'/%3E%3Crect x='5' y='5' width='22' height='6' fill='%23000080'/%3E%3Ctext x='16' y='24' font-family='monospace' font-size='13' font-weight='bold' text-anchor='middle' fill='%23008000'%3E%24%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Login / Setup / Sign Up Overlay (Win95 Logon Dialog) -->
+  <div id="login-overlay" class="login-overlay hidden" role="dialog" aria-modal="true" aria-label="Sign in to myfinance" aria-hidden="true">
+    <div class="win-dialog login-card" style="max-height:90vh;overflow-y:auto;">
+      <div class="win-titlebar">
+        <div class="win-titlebar-left">
+          <span class="win-pixel-icon" aria-hidden="true">💰</span>
+          <span id="login-titlebar-text" class="win-titlebar-text">Enter Network Password — myfinance</span>
+        </div>
+      </div>
+      <div class="login-body">
+        <div class="login-header-row">
+          <div class="brand-mark large" aria-hidden="true">mf</div>
+          <div class="login-intro">
+            <h1>myfinance</h1>
+            <p id="login-subtitle" class="muted">Sign in to access your personal finance ledger.</p>
+          </div>
+        </div>
+        <div id="auth-setup-banner" class="info-banner hidden" style="margin-bottom:10px;">
+          <span><strong>First-Time Setup:</strong> Create the administrator account to initialize your instance.</span>
+        </div>
+        <div id="auth-mode-tabs" class="row-gap" style="margin-bottom:10px;">
+          <button type="button" id="mode-signin-btn" class="btn btn-primary btn-sm" style="flex:1">Sign In</button>
+          <button type="button" id="mode-signup-btn" class="btn btn-ghost btn-sm" style="flex:1">Sign Up</button>
+        </div>
+        <form id="login-form" class="stack-md">
+          <label class="field">
+            <span>Username:</span>
+            <input type="text" id="login-username" autocomplete="username" required placeholder="Enter username" />
+          </label>
+          <label class="field">
+            <span>Password:</span>
+            <input type="password" id="login-password" autocomplete="current-password" required placeholder="Enter password" />
+          </label>
+          <label class="field hidden" id="login-password-confirm-wrap">
+            <span>Confirm Password:</span>
+            <input type="password" id="login-password-confirm" autocomplete="new-password" placeholder="Re-enter password" />
+          </label>
+
+          <div id="signup-onboarding-fields" class="stack-sm hidden">
+            <label class="field">
+              <span>Display Name (optional):</span>
+              <input type="text" id="register-display-name" placeholder="Your name" />
+            </label>
+            <label class="field">
+              <span>Primary Currency:</span>
+              <select id="reg-currency"></select>
+            </label>
+            <hr class="divider" />
+            <div class="muted sm" style="font-weight:700;">Starting Numbers (optional, <span id="reg-currency-hint">USD</span>)</div>
+            <div class="form-grid-3">
+              <label class="field"><span>Bank Balance</span><input type="number" step="0.01" min="0" id="reg-bank" placeholder="0.00" /></label>
+              <label class="field"><span>Cash Balance</span><input type="number" step="0.01" min="0" id="reg-cash" placeholder="0.00" /></label>
+              <label class="field"><span>Monthly Income</span><input type="number" step="0.01" min="0" id="reg-income" placeholder="0.00" /></label>
+            </div>
+            <hr class="divider" />
+            <div class="card-head wrap" style="margin-bottom:4px;">
+              <span class="muted sm" style="font-weight:700;">Fixed Monthly Bills (optional)</span>
+              <button type="button" id="reg-add-bill-btn" class="btn btn-ghost btn-sm">+ Add Bill</button>
+            </div>
+            <div id="reg-bills-list" class="stack-sm"></div>
+            <label class="inline-check" style="margin-top:4px;">
+              <input type="checkbox" id="reg-load-demo" />
+              <span>Pre-fill with sample demo data to explore charts</span>
+            </label>
+          </div>
+
+          <div id="login-error" class="form-error hidden"></div>
+          <div class="login-actions">
+            <button type="submit" id="login-submit-btn" class="btn btn-primary btn-full">Sign In</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Main Desktop Window -->
+  <div class="desktop-stage">
+    <div id="main-window" class="win-window">
+      <div class="win-titlebar">
+        <div class="win-titlebar-left">
+          <span class="win-pixel-icon" aria-hidden="true">💼</span>
+          <span class="win-titlebar-text">myfinance — Personal Finance &amp; Wealth Planner (<span id="titlebar-currency">USD</span>)</span>
+        </div>
+        <div class="win-titlebar-controls">
+          <button type="button" id="win-maximize-btn" class="win-ctrl-btn" title="Toggle window width" aria-label="Toggle maximize">□</button>
+        </div>
+      </div>
+
+      <div class="app-shell">
+        <!-- Explorer Sidebar (Desktop) -->
+        <aside class="sidebar">
+          <div class="sidebar-brand">
+            <div class="brand-mark" aria-hidden="true">mf</div>
+            <div>
+              <div class="brand-name">myfinance</div>
+              <div class="brand-sub">Personal Ledger</div>
+            </div>
+          </div>
+
+          <div class="sidebar-section-label">Folders</div>
+          <nav class="nav-list" role="tablist" aria-label="Main navigation">
+            <button type="button" class="nav-item active" role="tab" aria-selected="true" data-tab="overview">
+              <span class="nav-icon">📊</span><span>Overview</span>
+            </button>
+            <button type="button" class="nav-item" role="tab" aria-selected="false" data-tab="transactions">
+              <span class="nav-icon">💳</span><span>Transactions</span>
+            </button>
+            <button type="button" class="nav-item" role="tab" aria-selected="false" data-tab="budget">
+              <span class="nav-icon">🎯</span><span>Monthly Budget</span>
+            </button>
+            <button type="button" class="nav-item" role="tab" aria-selected="false" data-tab="goals">
+              <span class="nav-icon">🏆</span><span>Goals &amp; Debts</span>
+            </button>
+            <button type="button" class="nav-item" role="tab" aria-selected="false" data-tab="analysis">
+              <span class="nav-icon">📈</span><span>Analysis</span>
+            </button>
+            <button type="button" class="nav-item" role="tab" aria-selected="false" data-tab="settings">
+              <span class="nav-icon">⚙️</span><span>Automation &amp; Settings</span>
+            </button>
+          </nav>
+
+          <div class="sidebar-footer">
+            <div class="mini-stat">
+              <span class="muted">User</span>
+              <strong id="sidebar-username">—</strong>
+            </div>
+            <div class="mini-stat">
+              <span class="muted">Currency</span>
+              <strong id="sidebar-currency">USD</strong>
+            </div>
+            <div class="mini-stat">
+              <span class="muted">Storage</span>
+              <strong>Local SQLite</strong>
+            </div>
+          </div>
+        </aside>
+
+        <!-- Main Workspace -->
+        <div class="main-wrap">
+          <header class="topbar">
+            <div class="topbar-left">
+              <div class="mobile-brand">
+                <div class="brand-mark sm" aria-hidden="true">mf</div>
+                <strong>myfinance</strong>
+              </div>
+              <div class="month-switcher" role="group" aria-label="Select month">
+                <button type="button" id="prev-month-btn" class="btn btn-sm" title="Previous month">◀</button>
+                <span id="current-month-label" class="month-label">Loading...</span>
+                <button type="button" id="next-month-btn" class="btn btn-sm" title="Next month">▶</button>
+                <button type="button" id="today-month-btn" class="btn btn-ghost btn-sm today-btn hidden" title="Jump to current month">Today</button>
+              </div>
+            </div>
+
+            <div class="topbar-actions">
+              <button type="button" id="logout-btn" class="btn btn-ghost" title="Sign out / switch user">🚪 Sign Out</button>
+              <button type="button" id="open-add-tx-btn" class="btn btn-primary" title="Shortcut: Alt+N">+ Add Transaction</button>
+            </div>
+          </header>
+
+          <main class="content">
+            <!-- TAB 1: OVERVIEW -->
+            <section id="tab-overview" class="tab-panel active">
+              <div id="overview-alerts" class="alerts-stack"></div>
+
+              <div class="kpi-grid" id="overview-kpis"></div>
+
+              <div class="featured-goal-card hidden" id="featured-goal-card"></div>
+
+              <div class="charts-grid">
+                <article class="card">
+                  <div class="card-head">
+                    <div>
+                      <h3>Income vs. Expenses</h3>
+                      <p class="muted sm">6-month cashflow comparison (<span class="js-currency-code">USD</span>)</p>
+                    </div>
+                  </div>
+                  <div id="chart-income-expense" class="chart-box"></div>
+                </article>
+
+                <article class="card">
+                  <div class="card-head">
+                    <div>
+                      <h3>Monthly Spending Breakdown</h3>
+                      <p class="muted sm" id="donut-subtitle">Current month by category</p>
+                    </div>
+                  </div>
+                  <div id="chart-spending-donut" class="chart-box"></div>
+                </article>
+
+                <article class="card">
+                  <div class="card-head">
+                    <div>
+                      <h3>Budget Utilization</h3>
+                      <p class="muted sm">Actual vs. planned limits</p>
+                    </div>
+                    <button type="button" class="btn btn-ghost btn-sm" data-goto-tab="budget">Edit Budget →</button>
+                  </div>
+                  <div id="overview-budget-bars" class="budget-bars-preview"></div>
+                </article>
+
+                <article class="card">
+                  <div class="card-head">
+                    <div>
+                      <h3>Net Savings Trend</h3>
+                      <p class="muted sm">Monthly net cashflow (<span class="js-currency-code">USD</span>)</p>
+                    </div>
+                  </div>
+                  <div id="chart-net-trend" class="chart-box"></div>
+                </article>
+              </div>
+
+              <article class="card">
+                <div class="card-head wrap">
+                  <div>
+                    <h3>Recent Transactions</h3>
+                    <p class="muted sm">Latest logged expenses, income, and transfers</p>
+                  </div>
+                  <div class="row-gap">
+                    <button type="button" class="btn btn-ghost btn-sm" id="quick-expense-btn">+ Quick Expense</button>
+                    <button type="button" class="btn btn-ghost btn-sm" data-goto-tab="transactions">View All →</button>
+                  </div>
+                </div>
+                <div id="overview-recent-tx"></div>
+              </article>
+            </section>
+
+            <!-- TAB 2: TRANSACTIONS -->
+            <section id="tab-transactions" class="tab-panel">
+              <div class="accounts-strip" id="tx-accounts-strip"></div>
+
+              <article class="card">
+                <div class="card-head wrap">
+                  <div>
+                    <h3>Transaction Ledger</h3>
+                    <p class="muted sm">Filter, search, edit, or export your transactions</p>
+                  </div>
+                  <div class="row-gap">
+                    <button type="button" id="export-csv-btn" class="btn btn-ghost btn-sm">⬇ Export CSV</button>
+                    <button type="button" id="tx-tab-add-btn" class="btn btn-primary btn-sm">+ Add Transaction</button>
+                  </div>
+                </div>
+
+                <div class="filters-bar">
+                  <select id="filter-month-scope" aria-label="Month filter">
+                    <option value="current">Selected Month</option>
+                    <option value="all">All Months</option>
+                  </select>
+                  <select id="filter-type" aria-label="Type filter">
+                    <option value="">All Types</option>
+                    <option value="expense">Expense</option>
+                    <option value="income">Income</option>
+                    <option value="transfer">Transfer</option>
+                  </select>
+                  <select id="filter-category" aria-label="Category filter">
+                    <option value="">All Categories</option>
+                  </select>
+                  <select id="filter-account" aria-label="Account filter">
+                    <option value="">All Accounts</option>
+                  </select>
+                  <input type="search" id="filter-search" placeholder="Search description, account..." aria-label="Search transactions" />
+                </div>
+
+                <div id="tx-summary-bar" class="tx-summary-bar hidden"></div>
+                <div id="transactions-list-wrap"></div>
+              </article>
+            </section>
+
+            <!-- TAB 3: MONTHLY BUDGET -->
+            <section id="tab-budget" class="tab-panel">
+              <div class="info-banner" id="budget-rationale-banner"></div>
+              <div class="kpi-grid" id="budget-summary-kpis"></div>
+
+              <article class="card">
+                <div class="card-head wrap">
+                  <div>
+                    <h3>Category Spending Limits</h3>
+                    <p class="muted sm">Alerts trigger at 80% (Warning) and 100% (Exceeded)</p>
+                  </div>
+                  <div class="row-gap">
+                    <label class="inline-check">
+                      <input type="radio" name="budget-scope" value="month" checked />
+                      <span>This month only</span>
+                    </label>
+                    <label class="inline-check">
+                      <input type="radio" name="budget-scope" value="default" />
+                      <span>Default template</span>
+                    </label>
+                    <button type="button" id="reset-budgets-btn" class="btn btn-ghost btn-sm hidden" title="Clear month-specific overrides and revert to default template">↺ Reset Month to Default</button>
+                    <button type="button" id="sync-budgets-btn" class="btn btn-ghost btn-sm" title="Match default limits to active fixed recurring payments">🔄 Sync from Fixed Payments</button>
+                    <button type="button" id="save-budgets-btn" class="btn btn-primary btn-sm">Save Budget Limits</button>
+                  </div>
+                </div>
+                <div id="budget-categories-list"></div>
+              </article>
+            </section>
+
+            <!-- TAB 4: GOALS & DEBTS -->
+            <section id="tab-goals" class="tab-panel">
+              <article class="card">
+                <div class="card-head wrap">
+                  <div>
+                    <h3>Savings &amp; Financial Goals</h3>
+                    <p class="muted sm">Track target, current amount, monthly contribution, and ETA</p>
+                  </div>
+                  <button type="button" id="open-add-goal-btn" class="btn btn-primary btn-sm">+ New Goal</button>
+                </div>
+                <div id="goals-grid" class="goals-grid"></div>
+              </article>
+
+              <article class="card">
+                <div class="card-head wrap">
+                  <div>
+                    <h3>Debts &amp; Financial Obligations</h3>
+                    <p class="muted sm">Track active installments, record payments, and monitor deferred commitments</p>
+                  </div>
+                  <button type="button" id="open-add-debt-btn" class="btn btn-ghost btn-sm">+ Add Debt</button>
+                </div>
+                <div id="debts-list" class="goals-grid"></div>
+              </article>
+            </section>
+
+            <!-- TAB 5: FINANCIAL ANALYSIS -->
+            <section id="tab-analysis" class="tab-panel">
+              <article class="card">
+                <div class="card-head wrap">
+                  <div>
+                    <h3>Monthly Financial Analyst Report</h3>
+                    <p class="muted sm" id="analysis-subtitle">Spending patterns, month-over-month comparison &amp; actionable advice</p>
+                  </div>
+                  <div class="row-gap">
+                    <button type="button" id="download-report-btn" class="btn btn-ghost btn-sm">⬇ Download Report (.md)</button>
+                    <button type="button" id="print-report-btn" class="btn btn-primary btn-sm">🖨 Print Report</button>
+                  </div>
+                </div>
+                <div id="analysis-content"></div>
+              </article>
+            </section>
+
+            <!-- TAB 6: AUTOMATION & SETTINGS -->
+            <section id="tab-settings" class="tab-panel">
+              <div class="settings-grid">
+                <article class="card span-2" id="users-management-card">
+                  <div class="card-head wrap">
+                    <div>
+                      <h3>User Accounts</h3>
+                      <p class="muted sm">Signed in as <strong id="settings-current-user">—</strong> · Isolated personal ledgers</p>
+                    </div>
+                    <button type="button" id="open-add-user-btn" class="btn btn-ghost btn-sm hidden">+ Add User</button>
+                  </div>
+                  <div id="settings-users-list"></div>
+                </article>
+
+                <article class="card span-2">
+                  <div class="card-head wrap">
+                    <div>
+                      <h3>Recurring Monthly Items</h3>
+                      <p class="muted sm">Add or edit salary, bills, and subscriptions — set start date, amount, and card/account billing day</p>
+                    </div>
+                    <div class="row-gap">
+                      <button type="button" id="apply-recurring-btn" class="btn btn-primary btn-sm">⚡ Post Due Items for Month</button>
+                      <button type="button" id="open-add-recurring-btn" class="btn btn-ghost btn-sm">+ Add Recurring</button>
+                    </div>
+                  </div>
+                  <div id="recurring-list"></div>
+                </article>
+
+                <article class="card">
+                  <div class="card-head">
+                    <div>
+                      <h3>Auto-Categorization Rules</h3>
+                      <p class="muted sm">Match keywords in description automatically</p>
+                    </div>
+                  </div>
+                  <form id="add-rule-form" class="inline-form">
+                    <input type="text" id="rule-keyword" placeholder="Keyword (e.g. coffee)" required />
+                    <select id="rule-category"></select>
+                    <button type="submit" class="btn btn-primary btn-sm">Add</button>
+                  </form>
+                  <div id="rules-list" class="rules-tags"></div>
+                </article>
+
+                <article class="card">
+                  <div class="card-head wrap">
+                    <div>
+                      <h3>Accounts &amp; Balances</h3>
+                      <p class="muted sm">Manage Bank, Cash, Savings, or Credit Card accounts</p>
+                    </div>
+                    <button type="button" id="open-add-account-btn" class="btn btn-ghost btn-sm">+ Add Account</button>
+                  </div>
+                  <div id="settings-accounts-list"></div>
+                </article>
+
+                <article class="card">
+                  <div class="card-head wrap">
+                    <div>
+                      <h3>Categories</h3>
+                      <p class="muted sm">Expense and income categories</p>
+                    </div>
+                    <button type="button" id="open-add-category-btn" class="btn btn-ghost btn-sm">+ Add Category</button>
+                  </div>
+                  <div id="settings-categories-list" class="rules-tags"></div>
+                </article>
+
+                <article class="card">
+                  <div class="card-head">
+                    <div>
+                      <h3>General &amp; Security</h3>
+                      <p class="muted sm">Profile, currency, baseline income &amp; password</p>
+                    </div>
+                  </div>
+                  <form id="settings-profile-form" class="stack-sm">
+                    <label class="field">
+                      <span>Display Name</span>
+                      <div class="row-gap">
+                        <input type="text" id="setting-display-name" maxlength="64" placeholder="Your display name" />
+                        <button type="submit" class="btn btn-ghost btn-sm">Save</button>
+                      </div>
+                    </label>
+                  </form>
+                  <form id="settings-currency-form" class="stack-sm" style="margin-top:8px">
+                    <label class="field">
+                      <span>Ledger Currency</span>
+                      <div class="row-gap">
+                        <select id="setting-currency" style="flex:1"></select>
+                        <button type="submit" class="btn btn-ghost btn-sm">Save</button>
+                      </div>
+                    </label>
+                  </form>
+                  <form id="settings-income-form" class="stack-sm" style="margin-top:8px">
+                    <label class="field">
+                      <span>Planned Monthly Net Income (<span id="setting-income-currency">USD</span>)</span>
+                      <div class="row-gap">
+                        <input type="number" step="0.01" min="0" id="setting-planned-income" required />
+                        <button type="submit" class="btn btn-primary btn-sm">Save</button>
+                      </div>
+                    </label>
+                  </form>
+                  <div id="settings-auto-post-wrap" style="margin-top:10px">
+                    <label class="inline-check">
+                      <input type="checkbox" id="setting-auto-post" />
+                      <span>Auto-post due recurring items for current month when opening Dashboard</span>
+                    </label>
+                  </div>
+                  <hr class="divider" />
+                  <form id="settings-password-form" class="stack-sm">
+                    <div style="font-weight:700;font-size:12px;">Change Password <span id="auth-status-badge" class="badge badge-ok">Protected</span></div>
+                    <label class="field">
+                      <span>Current Password</span>
+                      <input type="password" id="setting-current-password" autocomplete="current-password" required placeholder="Current password" />
+                    </label>
+                    <label class="field">
+                      <span>New Password (min 8 chars)</span>
+                      <input type="password" id="setting-new-password" autocomplete="new-password" required minlength="8" placeholder="New password" />
+                    </label>
+                    <label class="field">
+                      <span>Confirm New Password</span>
+                      <input type="password" id="setting-confirm-password" autocomplete="new-password" required minlength="8" placeholder="Re-enter new password" />
+                    </label>
+                    <div class="row-gap">
+                      <button type="submit" class="btn btn-ghost btn-sm">Update Password</button>
+                    </div>
+                  </form>
+                </article>
+
+                <article class="card span-2">
+                  <div class="card-head">
+                    <div>
+                      <h3>Backup, Sample Data &amp; Export</h3>
+                      <p class="muted sm">Portable JSON backup, restore, CSV export, and sample demo dataset</p>
+                    </div>
+                  </div>
+                  <div class="backup-actions-grid">
+                    <button type="button" id="export-json-btn" class="btn btn-primary">⬇ Download Full Backup (.json)</button>
+                    <button type="button" id="export-all-csv-btn" class="btn btn-ghost">⬇ Export All Transactions (.csv)</button>
+                    <label class="btn btn-ghost file-btn" tabindex="0">
+                      ⬆ Restore from JSON Backup
+                      <input type="file" id="import-json-input" accept=".json,application/json" hidden />
+                    </label>
+                    <button type="button" id="load-demo-btn" class="btn btn-ghost">✨ Load Sample Demo Data</button>
+                  </div>
+                </article>
+              </div>
+            </section>
+          </main>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Classic Windows 95 Start Menu Popup -->
+  <div id="start-menu" class="start-menu hidden" role="menu" aria-label="Start menu">
+    <div class="start-menu-banner">
+      <span><strong>myfinance</strong> 95</span>
+    </div>
+    <div class="start-menu-items">
+      <button type="button" class="start-menu-item" data-goto-tab="overview"><span>📊</span><span>Overview</span></button>
+      <button type="button" class="start-menu-item" data-goto-tab="transactions"><span>💳</span><span>Transactions</span></button>
+      <button type="button" class="start-menu-item" data-goto-tab="budget"><span>🎯</span><span>Monthly Budget</span></button>
+      <button type="button" class="start-menu-item" data-goto-tab="goals"><span>🏆</span><span>Goals &amp; Debts</span></button>
+      <button type="button" class="start-menu-item" data-goto-tab="analysis"><span>📈</span><span>Financial Analyst</span></button>
+      <button type="button" class="start-menu-item" data-goto-tab="settings"><span>⚙️</span><span>Automation &amp; Settings</span></button>
+      <hr class="start-divider" />
+      <button type="button" class="start-menu-item" id="start-add-tx-btn"><span>➕</span><span>New Transaction (Alt+N)</span></button>
+      <button type="button" class="start-menu-item" id="start-post-recurring-btn"><span>⚡</span><span>Post Due Recurring</span></button>
+      <button type="button" class="start-menu-item" id="start-backup-btn"><span>💾</span><span>Download JSON Backup</span></button>
+      <button type="button" class="start-menu-item" id="start-print-btn"><span>🖨</span><span>Print Report</span></button>
+      <button type="button" class="start-menu-item" id="start-lock-btn"><span>🚪</span><span>Sign Out</span></button>
+    </div>
+  </div>
+
+  <!-- Unified Windows 95 Taskbar -->
+  <footer class="win-taskbar" aria-label="Taskbar navigation">
+    <button type="button" id="start-btn" class="start-btn" aria-expanded="false" aria-controls="start-menu">
+      <span class="win-flag" aria-hidden="true">
+        <i style="background:#ff0000"></i><i style="background:#008000"></i>
+        <i style="background:#0000ff"></i><i style="background:#ffff00"></i>
+      </span>
+      <strong>Start</strong>
+    </button>
+
+    <div class="taskbar-sep" aria-hidden="true"></div>
+
+    <nav class="taskbar-tasks" role="tablist" aria-label="Window tabs">
+      <button type="button" class="taskbar-item active" role="tab" aria-selected="true" data-tab="overview"><span>📊</span><span class="task-lbl">Overview</span></button>
+      <button type="button" class="taskbar-item" role="tab" aria-selected="false" data-tab="transactions"><span>💳</span><span class="task-lbl">Txns</span></button>
+      <button type="button" class="taskbar-item" role="tab" aria-selected="false" data-tab="budget"><span>🎯</span><span class="task-lbl">Budget</span></button>
+      <button type="button" class="taskbar-item" role="tab" aria-selected="false" data-tab="goals"><span>🏆</span><span class="task-lbl">Goals</span></button>
+      <button type="button" class="taskbar-item" role="tab" aria-selected="false" data-tab="analysis"><span>📈</span><span class="task-lbl">Analyst</span></button>
+      <button type="button" class="taskbar-item" role="tab" aria-selected="false" data-tab="settings"><span>⚙️</span><span class="task-lbl">Setup</span></button>
+    </nav>
+
+    <div class="taskbar-tray" aria-label="System tray">
+      <span id="tray-lock-indicator" title="Security status">🔒</span>
+      <span id="tray-currency" class="tray-currency">USD</span>
+      <span id="tray-clock" class="num">--:--</span>
+    </div>
+  </footer>
+
+  <!-- Win95 Modal Dialog Backdrop -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" aria-hidden="true">
+    <div id="modal-dialog" class="modal-dialog win-dialog" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="win-titlebar modal-head">
+        <div class="win-titlebar-left">
+          <span class="win-pixel-icon" aria-hidden="true">📄</span>
+          <h3 id="modal-title">Dialog</h3>
+        </div>
+        <button type="button" id="modal-close-btn" class="win-ctrl-btn" aria-label="Close">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Toast Notification (Win95 Yellow Balloon) -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/charts.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
