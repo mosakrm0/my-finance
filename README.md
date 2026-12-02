@@ -8,7 +8,7 @@ A zero-dependency, multi-user, multi-currency self-hosted Personal Finance web a
 - **Overview & Interactive SVG Charts**: Income vs. expenses bar chart, category spending donut, budget utilization bars, net savings trend line, and featured goal progress.
 - **Transaction Ledger**: Track expenses, income, and account-to-account transfers with live keyword auto-categorization, filtering, account reconciliation, and CSV/JSON export.
 - **Flexible Monthly Budgets**: Set default templates or month-specific category overrides with 80% warning and 100% exceeded alerts, plus one-click syncing from recurring bills.
-- **Goals & Debts**: Track goal targets, monthly contributions, completion ETAs, and active/deferred/paid debts with payment logging.
+- **Goals & Debts**: Track goal targets, monthly contributions, completion ETAs, and Islamic interest-free (zero-riba) active/deferred/paid debts with payment logging.
 - **Monthly Financial Analyst**: Month-over-month spending comparisons, savings rate tracking, actionable recommendations, and downloadable Markdown reports.
 - **Automation & Sample Data**: Idempotent recurring monthly posting, custom auto-categorization rules, full JSON backup/restore, and an optional sample demo dataset for new users.
 
@@ -28,14 +28,15 @@ Open `http://127.0.0.1:8085` in your browser. On first launch, create your admin
 
 ## 2. Run with Docker Compose
 
-Copy `.env.example` to `.env`, review the settings, and start the container:
+Copy `.env.example` to `.env`, ensure `./data` is writable by the container's `appuser` (UID `1000`), and start the container:
 
 ```bash
 cp .env.example .env
+mkdir -p data && chown -R 1000:1000 data
 docker compose up -d --build
 ```
 
-The service binds to `127.0.0.1:8085` by default and persists SQLite databases under `./data/`.
+The service binds to `127.0.0.1:8085` on the host by default (`HOST=0.0.0.0` inside the container) and persists SQLite databases under `./data/`.
 
 ---
 
@@ -43,15 +44,17 @@ The service binds to `127.0.0.1:8085` by default and persists SQLite databases u
 
 | Variable | Default | Description |
 |---|---|---|
-| `HOST` | `0.0.0.0` | Bind address inside the container/process |
+| `HOST` | `127.0.0.1` (local) / `0.0.0.0` (Docker) | Bind address for the HTTP server process |
 | `PORT` | `8085` | HTTP listening port |
 | `DB_PATH` | `./data/finance.db` | Primary admin SQLite database path (`/data/finance.db` in Docker) |
 | `ADMIN_USERNAME` | `admin` | Username used when bootstrapping with `APP_PASSWORD` |
 | `APP_PASSWORD` | *(empty)* | Optional initial admin password (min 8 chars). Leave empty for first-run web setup |
-| `ALLOW_REGISTRATION` | `1` | `1` allows public self-registration; `0` restricts user creation to admins |
+| `ALLOW_REGISTRATION` | `1` | `1`/`true`/`yes`/`on` allows public self-registration; `0`/`false`/`no`/`off` restricts user creation to admins |
 | `MAX_USERS` | `100` | Maximum number of registered users (`0` = unlimited) |
 | `DEFAULT_CURRENCY` | `USD` | Default ISO currency code for newly created ledgers |
-| `TRUST_PROXY` | `0` | Set to `1` only behind a trusted reverse proxy setting `X-Forwarded-For` and `X-Forwarded-Proto` |
+| `TRUST_PROXY` | `0` | Set to `1` only behind a trusted reverse proxy setting `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Proto` |
+| `TRUSTED_PROXIES` | *(empty)* | Optional comma-separated CIDRs/IPs trusted as proxies in addition to loopback (`127.0.0.0/8`, `::1`) and RFC1918 ranges |
+| `QUIET_LOGS` | `0` | Set to `1` to suppress per-request HTTP access logs |
 | `TZ` | `UTC` | Container timezone for dates and monthly rollups |
 | `ZROK_TOKEN` | *(empty)* | Reserved `zrok` share token when using `docker compose --profile zrok` |
 
@@ -60,10 +63,12 @@ The service binds to `127.0.0.1:8085` by default and persists SQLite databases u
 ## 4. Exposing Online Safely
 
 When sharing an instance online:
-1. Run behind an HTTPS-terminating reverse proxy (Caddy, Nginx, Cloudflare Tunnel, or `zrok`) and set `TRUST_PROXY=1` so `Secure` session cookies and client IP rate limiting work accurately.
+1. Run behind an HTTPS-terminating reverse proxy (Caddy, Nginx, Cloudflare Tunnel, or `zrok`) and set `TRUST_PROXY=1` so `Secure` session cookies, HSTS headers, and client IP rate limiting work accurately.
 2. Decide whether public signups should be open (`ALLOW_REGISTRATION=1`, bounded by `MAX_USERS`) or invite-only (`ALLOW_REGISTRATION=0`).
-3. If using Docker `openziti/zrok`:
+3. If using Docker `openziti/zrok`, create the external `zrok_data` volume, enable your `zrok` environment once, and reserve your public share:
    ```bash
+   docker volume create zrok_data
+   docker run --rm -it -v zrok_data:/home/ziggy/.zrok openziti/zrok enable <ACCOUNT_TOKEN>
    docker run --rm -v zrok_data:/home/ziggy/.zrok openziti/zrok \
      reserve public http://127.0.0.1:8085
    ```
@@ -76,9 +81,9 @@ When sharing an instance online:
 
 ## 5. Security Architecture
 
-- **Password Hashing**: PBKDF2-HMAC-SHA256 (`200,000` iterations, 16-byte random salt) with constant-time comparison and dummy verification on unknown usernames.
-- **Session Management**: `HttpOnly`, `SameSite=Lax` (and `Secure` over HTTPS) HMAC-SHA256 signed tokens with per-user `token_version` revocation on logout and password change.
-- **Rate Limiting & CSRF**: IP-window rate limiting on login, setup, registration, and password updates, plus `Origin`/`Referer` verification on mutating requests.
+- **Password Hashing**: PBKDF2-HMAC-SHA256 (`200,000` iterations, 16-byte random salt) with constant-time comparison, dummy verification on unknown usernames, and bounded auth concurrency.
+- **Session Management**: `HttpOnly`, `SameSite=Lax` (and `Secure` + `Strict-Transport-Security` over HTTPS) HMAC-SHA256 signed tokens with per-user `token_version` revocation on logout and password change, plus `users.rotate_session_secret()` (`python3 -c "import users; users.rotate_session_secret()"`) to rotate the signing secret and invalidate all active sessions.
+- **Rate Limiting & CSRF**: Atomic IP-window rate limiting with LRU tracking on login, setup, registration, and password updates, plus `Host`, `Sec-Fetch-Site`, and `Origin`/`Referer` verification on mutating requests.
 - **Security Headers & Export Safety**: Strict `Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Permissions-Policy`, and CSV formula-injection neutralization.
 
 ---

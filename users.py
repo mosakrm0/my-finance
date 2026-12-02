@@ -7,17 +7,30 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import auth
 import db
 
 USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,31}$")
 MIN_PASSWORD_LENGTH = 8
+MAX_PASSWORD_LENGTH = 1024
 MAX_DISPLAY_NAME_LENGTH = 64
 DEFAULT_MAX_USERS = 100
+
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_USERS_DBS: Dict[str, Tuple[str, str]] = {}
+
+
+class SetupCompletedError(Exception):
+    """Raised when initial admin setup is attempted after users already exist."""
+
+
+class MaxUsersError(Exception):
+    """Raised when creating a user would exceed the configured MAX_USERS cap."""
 
 USERS_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -45,20 +58,32 @@ def get_users_db_path(base_db_path: Optional[str] = None) -> str:
 
 
 @contextmanager
-def _get_conn(base_db_path: Optional[str] = None) -> Iterator[sqlite3.Connection]:
+def _get_conn(base_db_path: Optional[str] = None, immediate: bool = False) -> Iterator[sqlite3.Connection]:
     path = get_users_db_path(base_db_path)
     parent = Path(path).parent
     if str(parent) and str(parent) != ".":
         parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=15.0)
+    conn = sqlite3.connect(path, timeout=15.0, isolation_level=None if immediate else "")
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
     conn.execute("PRAGMA busy_timeout = 15000;")
     try:
+        if immediate:
+            conn.execute("BEGIN IMMEDIATE")
         yield conn
-        conn.commit()
+        if immediate:
+            conn.execute("COMMIT")
+        else:
+            conn.commit()
     except Exception:
-        conn.rollback()
+        if immediate:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        else:
+            conn.rollback()
         raise
     finally:
         conn.close()
@@ -105,64 +130,81 @@ def _clean_display_name(display_name: Any, fallback: str) -> str:
 
 
 def _validate_password(password: Any) -> str:
-    pw = str(password or "").strip()
-    if len(pw) < MIN_PASSWORD_LENGTH:
+    if not isinstance(password, str):
+        raise ValueError("Password must be a string")
+    if len(password) < MIN_PASSWORD_LENGTH:
         raise ValueError(f"Password must be at least {MIN_PASSWORD_LENGTH} characters")
-    return pw
+    if len(password) > MAX_PASSWORD_LENGTH:
+        raise ValueError(f"Password must be at most {MAX_PASSWORD_LENGTH} characters")
+    if not password.strip():
+        raise ValueError("Password cannot be only whitespace")
+    return password
 
 
 def init_users(base_db_path: Optional[str] = None) -> None:
     """Initialize users.db, shared session_secret, and optional APP_PASSWORD admin."""
     base = Path(base_db_path or db.get_db_path())
+    users_db_path = str(Path(get_users_db_path(base_db_path)).resolve())
     now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
     initial_pw = os.environ.get("APP_PASSWORD", "").strip()
     if initial_pw and len(initial_pw) < MIN_PASSWORD_LENGTH:
         raise ValueError(f"APP_PASSWORD must be at least {MIN_PASSWORD_LENGTH} characters")
+    if initial_pw and len(initial_pw) > MAX_PASSWORD_LENGTH:
+        raise ValueError(f"APP_PASSWORD must be at most {MAX_PASSWORD_LENGTH} characters")
+    admin_uname = get_default_admin_username() if initial_pw else ""
+    cache_key = (initial_pw, admin_uname)
 
-    need_admin_db_init = False
-    with _get_conn(base_db_path) as conn:
-        conn.execute("PRAGMA journal_mode = WAL;")
-        conn.executescript(USERS_SCHEMA_SQL)
-        cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
-        if "token_version" not in cols:
-            conn.execute("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0")
+    with _INIT_LOCK:
+        if _INITIALIZED_USERS_DBS.get(users_db_path) == cache_key and Path(users_db_path).exists():
+            return
 
-        existing_secret = conn.execute(
-            "SELECT value FROM meta WHERE key = 'session_secret'"
-        ).fetchone()
-        if not existing_secret:
-            legacy_secret = db.get_setting("session_secret", db_path=str(base)) if base.exists() else None
-            secret = legacy_secret or secrets.token_hex(32)
-            conn.execute(
-                "INSERT OR IGNORE INTO meta (key, value) VALUES ('session_secret', ?)",
-                (secret,),
-            )
+        need_admin_db_init = False
+        with _get_conn(base_db_path) as conn:
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.executescript(USERS_SCHEMA_SQL)
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+            if "token_version" not in cols:
+                conn.execute("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0")
 
-        if initial_pw:
-            admin_uname = get_default_admin_username()
-            admin_row = conn.execute(
-                "SELECT * FROM users WHERE username = ?",
-                (admin_uname,),
+            existing_secret = conn.execute(
+                "SELECT value FROM meta WHERE key = 'session_secret'"
             ).fetchone()
-            if not admin_row:
+            if not existing_secret:
+                try:
+                    legacy_secret = db.get_setting("session_secret", db_path=str(base)) if base.exists() else None
+                except sqlite3.Error:
+                    legacy_secret = None
+                secret = legacy_secret or secrets.token_hex(32)
                 conn.execute(
-                    """
-                    INSERT INTO users (username, display_name, password_hash, is_admin, db_filename, created_at)
-                    VALUES (?, ?, ?, 1, ?, ?)
-                    """,
-                    (admin_uname, admin_uname, auth.hash_password(initial_pw), base.name, now),
+                    "INSERT OR IGNORE INTO meta (key, value) VALUES ('session_secret', ?)",
+                    (secret,),
                 )
-                need_admin_db_init = True
-            elif not (admin_row["password_hash"] or "").strip():
-                conn.execute(
-                    "UPDATE users SET password_hash = ?, is_admin = 1 WHERE username = ?",
-                    (auth.hash_password(initial_pw), admin_uname),
-                )
-                need_admin_db_init = True
 
-    if need_admin_db_init:
-        db.init_db(db_path=str(base))
+            if initial_pw:
+                admin_row = conn.execute(
+                    "SELECT * FROM users WHERE username = ?",
+                    (admin_uname,),
+                ).fetchone()
+                if not admin_row:
+                    conn.execute(
+                        """
+                        INSERT INTO users (username, display_name, password_hash, is_admin, db_filename, created_at)
+                        VALUES (?, ?, ?, 1, ?, ?)
+                        """,
+                        (admin_uname, admin_uname, auth.hash_password(initial_pw), base.name, now),
+                    )
+                    need_admin_db_init = True
+                elif not (admin_row["password_hash"] or "").strip():
+                    conn.execute(
+                        "UPDATE users SET password_hash = ?, is_admin = 1 WHERE username = ?",
+                        (auth.hash_password(initial_pw), admin_uname),
+                    )
+                    need_admin_db_init = True
+
+        if need_admin_db_init:
+            db.init_db(db_path=str(base))
+        _INITIALIZED_USERS_DBS[users_db_path] = cache_key
 
 
 def get_session_secret(base_db_path: Optional[str] = None) -> str:
@@ -177,7 +219,21 @@ def get_session_secret(base_db_path: Optional[str] = None) -> str:
             "INSERT OR IGNORE INTO meta (key, value) VALUES ('session_secret', ?)",
             (secret,),
         )
-        return secret
+        row = conn.execute("SELECT value FROM meta WHERE key = 'session_secret'").fetchone()
+        return row["value"] if row else secret
+
+
+def rotate_session_secret(base_db_path: Optional[str] = None) -> str:
+    """Generate and persist a new HMAC session secret, invalidating prior session tokens."""
+    init_users(base_db_path)
+    new_secret = secrets.token_hex(32)
+    with _get_conn(base_db_path, immediate=True) as conn:
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('session_secret', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (new_secret,),
+        )
+    return new_secret
 
 
 def _format_user(row: sqlite3.Row) -> Dict[str, Any]:
@@ -242,6 +298,8 @@ def create_user(
     base_db_path: Optional[str] = None,
     db_filename: Optional[str] = None,
     currency: Optional[str] = None,
+    require_empty: bool = False,
+    max_users: int = 0,
 ) -> Dict[str, Any]:
     """Create a new user with an isolated SQLite database and required password."""
     init_users(base_db_path)
@@ -259,7 +317,13 @@ def create_user(
 
     now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
-    with _get_conn(base_db_path) as conn:
+    with _get_conn(base_db_path, immediate=True) as conn:
+        if require_empty or max_users > 0:
+            cnt = int(conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"])
+            if require_empty and cnt > 0:
+                raise SetupCompletedError("Initial setup has already been completed")
+            if max_users > 0 and cnt >= max_users:
+                raise MaxUsersError("Maximum number of registered users reached")
         existing = conn.execute("SELECT id FROM users WHERE username = ?", (uname,)).fetchone()
         if existing:
             raise ValueError(f"Username '{uname}' already exists")
@@ -332,7 +396,7 @@ def delete_user(
         raise ValueError("Cannot delete your own active account")
 
     base = Path(base_db_path or db.get_db_path())
-    with _get_conn(base_db_path) as conn:
+    with _get_conn(base_db_path, immediate=True) as conn:
         row = conn.execute("SELECT * FROM users WHERE username = ?", (uname,)).fetchone()
         if not row:
             raise db.NotFoundError(f"User '{uname}' not found")

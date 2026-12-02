@@ -67,6 +67,12 @@
               <span class="muted sm" style="font-weight:700;">Fixed Monthly Bills (optional)</span>
               <button type="button" id="reg-add-bill-btn" class="btn btn-ghost btn-sm">+ Add Bill</button>
             </div>
+            <div id="reg-bills-header" class="reg-bills-header hidden">
+              <span>Bill Name</span>
+              <span>Amount</span>
+              <span>Billing Day (1–31)</span>
+              <span></span>
+            </div>
             <div id="reg-bills-list" class="stack-sm"></div>
             <label class="inline-check" style="margin-top:4px;">
               <input type="checkbox" id="reg-load-demo" />
@@ -109,22 +115,22 @@
 
           <div class="sidebar-section-label">Folders</div>
           <nav class="nav-list" role="tablist" aria-label="Main navigation">
-            <button type="button" class="nav-item active" role="tab" aria-selected="true" data-tab="overview">
+            <button type="button" id="nav-tab-overview" class="nav-item active" role="tab" aria-selected="true" aria-controls="tab-overview" data-tab="overview">
               <span class="nav-icon">📊</span><span>Overview</span>
             </button>
-            <button type="button" class="nav-item" role="tab" aria-selected="false" data-tab="transactions">
+            <button type="button" id="nav-tab-transactions" class="nav-item" role="tab" aria-selected="false" aria-controls="tab-transactions" data-tab="transactions">
               <span class="nav-icon">💳</span><span>Transactions</span>
             </button>
-            <button type="button" class="nav-item" role="tab" aria-selected="false" data-tab="budget">
+            <button type="button" id="nav-tab-budget" class="nav-item" role="tab" aria-selected="false" aria-controls="tab-budget" data-tab="budget">
               <span class="nav-icon">🎯</span><span>Monthly Budget</span>
             </button>
-            <button type="button" class="nav-item" role="tab" aria-selected="false" data-tab="goals">
+            <button type="button" id="nav-tab-goals" class="nav-item" role="tab" aria-selected="false" aria-controls="tab-goals" data-tab="goals">
               <span class="nav-icon">🏆</span><span>Goals &amp; Debts</span>
             </button>
-            <button type="button" class="nav-item" role="tab" aria-selected="false" data-tab="analysis">
+            <button type="button" id="nav-tab-analysis" class="nav-item" role="tab" aria-selected="false" aria-controls="tab-analysis" data-tab="analysis">
               <span class="nav-icon">📈</span><span>Analysis</span>
             </button>
-            <button type="button" class="nav-item" role="tab" aria-selected="false" data-tab="settings">
+            <button type="button" id="nav-tab-settings" class="nav-item" role="tab" aria-selected="false" aria-controls="tab-settings" data-tab="settings">
               <span class="nav-icon">⚙️</span><span>Automation &amp; Settings</span>
             </button>
           </nav>
@@ -154,9 +160,9 @@
                 <strong>myfinance</strong>
               </div>
               <div class="month-switcher" role="group" aria-label="Select month">
-                <button type="button" id="prev-month-btn" class="btn btn-sm" title="Previous month">◀</button>
+                <button type="button" id="prev-month-btn" class="btn btn-sm" title="Previous month" aria-label="Previous month">◀</button>
                 <span id="current-month-label" class="month-label">Loading...</span>
-                <button type="button" id="next-month-btn" class="btn btn-sm" title="Next month">▶</button>
+                <button type="button" id="next-month-btn" class="btn btn-sm" title="Next month" aria-label="Next month">▶</button>
                 <button type="button" id="today-month-btn" class="btn btn-ghost btn-sm today-btn hidden" title="Jump to current month">Today</button>
               </div>
             </div>
@@ -169,7 +175,7 @@
 
           <main class="content">
             <!-- TAB 1: OVERVIEW -->
-            <section id="tab-overview" class="tab-panel active">
+            <section id="tab-overview" class="tab-panel active" role="tabpanel" aria-labelledby="nav-tab-overview">
               <div id="overview-alerts" class="alerts-stack"></div>
 
               <div class="kpi-grid" id="overview-kpis"></div>
@@ -235,7 +241,7 @@
             </section>
 
             <!-- TAB 2: TRANSACTIONS -->
-            <section id="tab-transactions" class="tab-panel">
+            <section id="tab-transactions" class="tab-panel" role="tabpanel" aria-labelledby="nav-tab-transactions">
               <div class="accounts-strip" id="tx-accounts-strip"></div>
 
               <article class="card">
@@ -276,7 +282,7 @@
             </section>
 
             <!-- TAB 3: MONTHLY BUDGET -->
-            <section id="tab-budget" class="tab-panel">
+            <section id="tab-budget" class="tab-panel" role="tabpanel" aria-labelledby="nav-tab-budget">
               <div class="info-banner" id="budget-rationale-banner"></div>
               <div class="kpi-grid" id="budget-summary-kpis"></div>
 
@@ -305,7 +311,7 @@
             </section>
 
             <!-- TAB 4: GOALS & DEBTS -->
-            <section id="tab-goals" class="tab-panel">
+            <section id="tab-goals" class="tab-panel" role="tabpanel" aria-labelledby="nav-tab-goals">
               <article class="card">
                 <div class="card-head wrap">
                   <div>
@@ -330,7 +336,7 @@
             </section>
 
             <!-- TAB 5: FINANCIAL ANALYSIS -->
-            <section id="tab-analysis" class="tab-panel">
+            <section id="tab-analysis" class="tab-panel" role="tabpanel" aria-labelledby="nav-tab-analysis">
               <article class="card">
                 <div class="card-head wrap">
                   <div>
@@ -347,7 +353,7 @@
             </section>
 
             <!-- TAB 6: AUTOMATION & SETTINGS -->
-            <section id="tab-settings" class="tab-panel">
+            <section id="tab-settings" class="tab-panel" role="tabpanel" aria-labelledby="nav-tab-settings">
               <div class="settings-grid">
                 <article class="card span-2" id="users-management-card">
                   <div class="card-head wrap">
@@ -382,8 +388,8 @@
                     </div>
                   </div>
                   <form id="add-rule-form" class="inline-form">
-                    <input type="text" id="rule-keyword" placeholder="Keyword (e.g. coffee)" required />
-                    <select id="rule-category"></select>
+                    <input type="text" id="rule-keyword" placeholder="Keyword (e.g. coffee)" aria-label="Rule keyword" required />
+                    <select id="rule-category" aria-label="Rule category"></select>
                     <button type="submit" class="btn btn-primary btn-sm">Add</button>
                   </form>
                   <div id="rules-list" class="rules-tags"></div>
@@ -482,7 +488,7 @@
                   <div class="backup-actions-grid">
                     <button type="button" id="export-json-btn" class="btn btn-primary">⬇ Download Full Backup (.json)</button>
                     <button type="button" id="export-all-csv-btn" class="btn btn-ghost">⬇ Export All Transactions (.csv)</button>
-                    <label class="btn btn-ghost file-btn" tabindex="0">
+                    <label class="btn btn-ghost file-btn" role="button" tabindex="0">
                       ⬆ Restore from JSON Backup
                       <input type="file" id="import-json-input" accept=".json,application/json" hidden />
                     </label>
@@ -503,18 +509,18 @@
       <span><strong>myfinance</strong> 95</span>
     </div>
     <div class="start-menu-items">
-      <button type="button" class="start-menu-item" data-goto-tab="overview"><span>📊</span><span>Overview</span></button>
-      <button type="button" class="start-menu-item" data-goto-tab="transactions"><span>💳</span><span>Transactions</span></button>
-      <button type="button" class="start-menu-item" data-goto-tab="budget"><span>🎯</span><span>Monthly Budget</span></button>
-      <button type="button" class="start-menu-item" data-goto-tab="goals"><span>🏆</span><span>Goals &amp; Debts</span></button>
-      <button type="button" class="start-menu-item" data-goto-tab="analysis"><span>📈</span><span>Financial Analyst</span></button>
-      <button type="button" class="start-menu-item" data-goto-tab="settings"><span>⚙️</span><span>Automation &amp; Settings</span></button>
+      <button type="button" class="start-menu-item" role="menuitem" data-goto-tab="overview"><span>📊</span><span>Overview</span></button>
+      <button type="button" class="start-menu-item" role="menuitem" data-goto-tab="transactions"><span>💳</span><span>Transactions</span></button>
+      <button type="button" class="start-menu-item" role="menuitem" data-goto-tab="budget"><span>🎯</span><span>Monthly Budget</span></button>
+      <button type="button" class="start-menu-item" role="menuitem" data-goto-tab="goals"><span>🏆</span><span>Goals &amp; Debts</span></button>
+      <button type="button" class="start-menu-item" role="menuitem" data-goto-tab="analysis"><span>📈</span><span>Financial Analyst</span></button>
+      <button type="button" class="start-menu-item" role="menuitem" data-goto-tab="settings"><span>⚙️</span><span>Automation &amp; Settings</span></button>
       <hr class="start-divider" />
-      <button type="button" class="start-menu-item" id="start-add-tx-btn"><span>➕</span><span>New Transaction (Alt+N)</span></button>
-      <button type="button" class="start-menu-item" id="start-post-recurring-btn"><span>⚡</span><span>Post Due Recurring</span></button>
-      <button type="button" class="start-menu-item" id="start-backup-btn"><span>💾</span><span>Download JSON Backup</span></button>
-      <button type="button" class="start-menu-item" id="start-print-btn"><span>🖨</span><span>Print Report</span></button>
-      <button type="button" class="start-menu-item" id="start-lock-btn"><span>🚪</span><span>Sign Out</span></button>
+      <button type="button" class="start-menu-item" role="menuitem" id="start-add-tx-btn"><span>➕</span><span>New Transaction (Alt+N)</span></button>
+      <button type="button" class="start-menu-item" role="menuitem" id="start-post-recurring-btn"><span>⚡</span><span>Post Due Recurring</span></button>
+      <button type="button" class="start-menu-item" role="menuitem" id="start-backup-btn"><span>💾</span><span>Download JSON Backup</span></button>
+      <button type="button" class="start-menu-item" role="menuitem" id="start-print-btn"><span>🖨</span><span>Print Report</span></button>
+      <button type="button" class="start-menu-item" role="menuitem" id="start-lock-btn"><span>🚪</span><span>Sign Out</span></button>
     </div>
   </div>
 
@@ -531,12 +537,12 @@
     <div class="taskbar-sep" aria-hidden="true"></div>
 
     <nav class="taskbar-tasks" role="tablist" aria-label="Window tabs">
-      <button type="button" class="taskbar-item active" role="tab" aria-selected="true" data-tab="overview"><span>📊</span><span class="task-lbl">Overview</span></button>
-      <button type="button" class="taskbar-item" role="tab" aria-selected="false" data-tab="transactions"><span>💳</span><span class="task-lbl">Txns</span></button>
-      <button type="button" class="taskbar-item" role="tab" aria-selected="false" data-tab="budget"><span>🎯</span><span class="task-lbl">Budget</span></button>
-      <button type="button" class="taskbar-item" role="tab" aria-selected="false" data-tab="goals"><span>🏆</span><span class="task-lbl">Goals</span></button>
-      <button type="button" class="taskbar-item" role="tab" aria-selected="false" data-tab="analysis"><span>📈</span><span class="task-lbl">Analyst</span></button>
-      <button type="button" class="taskbar-item" role="tab" aria-selected="false" data-tab="settings"><span>⚙️</span><span class="task-lbl">Setup</span></button>
+      <button type="button" class="taskbar-item active" role="tab" aria-selected="true" aria-controls="tab-overview" data-tab="overview"><span>📊</span><span class="task-lbl">Overview</span></button>
+      <button type="button" class="taskbar-item" role="tab" aria-selected="false" aria-controls="tab-transactions" data-tab="transactions"><span>💳</span><span class="task-lbl">Txns</span></button>
+      <button type="button" class="taskbar-item" role="tab" aria-selected="false" aria-controls="tab-budget" data-tab="budget"><span>🎯</span><span class="task-lbl">Budget</span></button>
+      <button type="button" class="taskbar-item" role="tab" aria-selected="false" aria-controls="tab-goals" data-tab="goals"><span>🏆</span><span class="task-lbl">Goals</span></button>
+      <button type="button" class="taskbar-item" role="tab" aria-selected="false" aria-controls="tab-analysis" data-tab="analysis"><span>📈</span><span class="task-lbl">Analyst</span></button>
+      <button type="button" class="taskbar-item" role="tab" aria-selected="false" aria-controls="tab-settings" data-tab="settings"><span>⚙️</span><span class="task-lbl">Setup</span></button>
     </nav>
 
     <div class="taskbar-tray" aria-label="System tray">

@@ -17,6 +17,8 @@ services:
       - MAX_USERS=${MAX_USERS:-100}
       - DEFAULT_CURRENCY=${DEFAULT_CURRENCY:-USD}
       - TRUST_PROXY=${TRUST_PROXY:-0}
+      - TRUSTED_PROXIES=${TRUSTED_PROXIES:-}
+      - QUIET_LOGS=${QUIET_LOGS:-0}
       - TZ=${TZ:-UTC}
 
   zrok:
@@ -28,7 +30,8 @@ services:
     # use bridge networking and target http://finance:8085 instead.
     network_mode: host
     depends_on:
-      - finance
+      finance:
+        condition: service_healthy
     volumes:
       - zrok_data:/home/ziggy/.zrok
     command: ["share", "reserved", "${ZROK_TOKEN}", "--headless"]

@@ -1,27 +1,40 @@
 /* Pure SVG charts for myfinance — Classic Windows 95 VGA palette, zero external dependencies */
 (function (global) {
+  function safeNum(val) {
+    const n = Number(val);
+    return Number.isFinite(n) ? n : 0;
+  }
+
+  function safeColor(color) {
+    const c = String(color || "").trim();
+    return /^#[0-9a-fA-F]{3,8}$/.test(c) ? c : "#008080";
+  }
+
   function fmtMoney(num, decimals) {
     const dec = Number.isInteger(decimals) ? decimals : 2;
-    return Number(num || 0).toLocaleString("en-US", {
+    return safeNum(num).toLocaleString("en-US", {
       minimumFractionDigits: dec,
       maximumFractionDigits: dec,
     });
   }
 
   function fmtAxisTick(val) {
-    const abs = Math.abs(val);
-    if (abs >= 1_000_000) return `${(val / 1_000_000).toFixed(1)}M`;
-    if (abs >= 10_000) return `${Math.round(val / 1_000)}k`;
-    if (abs >= 1_000) return `${(val / 1_000).toFixed(1)}k`;
-    return String(Math.round(val));
+    const v = safeNum(val);
+    const abs = Math.abs(v);
+    if (abs >= 999_500_000) return `${(v / 1_000_000_000).toFixed(1)}B`;
+    if (abs >= 999_500) return `${(v / 1_000_000).toFixed(1)}M`;
+    if (abs >= 10_000) return `${Math.round(v / 1_000)}k`;
+    if (abs >= 1_000) return `${(v / 1_000).toFixed(1)}k`;
+    return String(Math.round(v));
   }
 
   function escHtml(str) {
-    return String(str || "")
+    return String(str === null || str === undefined ? "" : str)
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function normCurrency(currency) {
@@ -42,19 +55,19 @@
     const curr = normCurrency(currency);
     const width = 520;
     const height = 220;
-    const padL = 52;
+    const maxVal = Math.max(
+      curr.decimals === 0 ? 10000 : 100,
+      ...trends.map((t) => Math.max(safeNum(t.income), safeNum(t.expense)))
+    );
+    const stepBase = curr.decimals === 0 ? 5000 : 50;
+    const niceMax = Math.ceil(maxVal / stepBase) * stepBase;
+    const maxTickLen = Math.max(...[0, 1, 2, 3, 4].map((i) => fmtAxisTick((niceMax / 4) * i).length));
+    const padL = maxTickLen > 6 ? 64 : 52;
     const padR = 14;
     const padT = 18;
     const padB = 34;
     const plotW = width - padL - padR;
     const plotH = height - padT - padB;
-
-    const maxVal = Math.max(
-      curr.decimals === 0 ? 10000 : 100,
-      ...trends.map((t) => Math.max(t.income || 0, t.expense || 0))
-    );
-    const stepBase = curr.decimals === 0 ? 5000 : 50;
-    const niceMax = Math.ceil(maxVal / stepBase) * stepBase;
 
     let gridSvg = "";
     for (let i = 0; i <= 4; i++) {
@@ -74,25 +87,32 @@
 
     trends.forEach((t, idx) => {
       const cx = padL + idx * slotW + slotW / 2;
-      const incVal = t.income || 0;
-      const expVal = t.expense || 0;
-      const incH = (incVal / niceMax) * plotH;
-      const expH = (expVal / niceMax) * plotH;
+      const incVal = Math.max(0, safeNum(t.income));
+      const expVal = Math.max(0, safeNum(t.expense));
+      const incH = incVal > 0 ? Math.max(2, (incVal / niceMax) * plotH) : 0;
+      const expH = expVal > 0 ? Math.max(2, (expVal / niceMax) * plotH) : 0;
       const incY = padT + plotH - incH;
       const expY = padT + plotH - expH;
+      const monthLbl = String(t.label || "").split(" ")[0];
+      const incRect = incVal > 0
+        ? `<rect x="${(cx - barW - 2).toFixed(1)}" y="${incY.toFixed(1)}" width="${barW}" height="${incH.toFixed(1)}"
+                rx="0" fill="#008000" stroke="#004000" stroke-width="1">
+            <title>${escHtml(t.label)} Income: ${fmtMoney(incVal, curr.decimals)} ${escHtml(curr.code)}</title>
+          </rect>`
+        : "";
+      const expRect = expVal > 0
+        ? `<rect x="${(cx + 2).toFixed(1)}" y="${expY.toFixed(1)}" width="${barW}" height="${expH.toFixed(1)}"
+                rx="0" fill="#C00000" stroke="#600000" stroke-width="1">
+            <title>${escHtml(t.label)} Expenses: ${fmtMoney(expVal, curr.decimals)} ${escHtml(curr.code)}</title>
+          </rect>`
+        : "";
 
       barsSvg += `
         <g>
-          <rect x="${(cx - barW - 2).toFixed(1)}" y="${incY.toFixed(1)}" width="${barW}" height="${Math.max(2, incH).toFixed(1)}"
-                rx="0" fill="#008000" stroke="#004000" stroke-width="1">
-            <title>${escHtml(t.label)} Income: ${fmtMoney(incVal, curr.decimals)} ${escHtml(curr.code)}</title>
-          </rect>
-          <rect x="${(cx + 2).toFixed(1)}" y="${expY.toFixed(1)}" width="${barW}" height="${Math.max(2, expH).toFixed(1)}"
-                rx="0" fill="#C00000" stroke="#600000" stroke-width="1">
-            <title>${escHtml(t.label)} Expenses: ${fmtMoney(expVal, curr.decimals)} ${escHtml(curr.code)}</title>
-          </rect>
+          ${incRect}
+          ${expRect}
           <text x="${cx.toFixed(1)}" y="${height - 10}" text-anchor="middle"
-                fill="#000000" font-size="10">${escHtml(t.label.split(" ")[0])}</text>
+                fill="#000000" font-size="10">${escHtml(monthLbl)}</text>
         </g>
       `;
     });
@@ -121,7 +141,8 @@
     }
 
     const curr = normCurrency(currency);
-    const total = breakdown.reduce((acc, item) => acc + (item.spent || 0), 0);
+    const positive = breakdown.filter((item) => safeNum(item.spent) > 0);
+    const total = positive.reduce((acc, item) => acc + safeNum(item.spent), 0);
     if (total <= 0) {
       container.innerHTML = '<p class="muted sm">No expenses logged for this month yet.</p>';
       return;
@@ -136,13 +157,14 @@
     let offset = 0;
     let arcs = "";
 
-    breakdown.forEach((item) => {
-      const val = item.spent || 0;
+    positive.forEach((item) => {
+      const val = safeNum(item.spent);
       const frac = val / total;
       const dash = frac * circ;
+      const col = safeColor(item.color);
       arcs += `
         <circle cx="${cx}" cy="${cy}" r="${r}" fill="none"
-                stroke="${escHtml(item.color || "#008080")}" stroke-width="${strokeW}"
+                stroke="${col}" stroke-width="${strokeW}"
                 stroke-dasharray="${dash.toFixed(2)} ${(circ - dash).toFixed(2)}"
                 stroke-dashoffset="${(-offset).toFixed(2)}"
                 transform="rotate(-90 ${cx} ${cy})">
@@ -152,18 +174,24 @@
       offset += dash;
     });
 
-    const legendRows = breakdown
+    const legendRows = positive
       .map((item) => {
-        const val = item.spent || 0;
+        const val = safeNum(item.spent);
         const pct = ((val / total) * 100).toFixed(1);
+        const col = safeColor(item.color);
         return `
           <div class="legend-row">
-            <span class="legend-label"><span class="legend-dot" style="background:${escHtml(item.color)}"></span>${escHtml(item.icon)} ${escHtml(item.name)}</span>
+            <span class="legend-label"><span class="legend-dot" style="background:${col}"></span>${escHtml(item.icon)} ${escHtml(item.name)}</span>
             <span class="num"><strong>${fmtMoney(val, curr.decimals)}</strong> <span class="muted">(${pct}%)</span></span>
           </div>
         `;
       })
       .join("");
+
+    const totalText = fmtMoney(total, curr.decimals);
+    const totalFontSize = totalText.length > 10
+      ? Math.max(7.5, Number((125 / totalText.length).toFixed(1)))
+      : 12.5;
 
     container.innerHTML = `
       <div class="donut-wrap">
@@ -171,7 +199,7 @@
           <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#DFDFDF" stroke-width="${strokeW}" />
           ${arcs}
           <circle cx="${cx}" cy="${cy}" r="${r - strokeW / 2}" fill="#FFFFFF" stroke="#808080" stroke-width="1" />
-          <text x="${cx}" y="${cy - 3}" text-anchor="middle" fill="#000000" font-family="Courier New, monospace" font-size="12.5" font-weight="700">${escHtml(fmtMoney(total, curr.decimals))}</text>
+          <text x="${cx}" y="${cy - 3}" text-anchor="middle" fill="#000000" font-family="Courier New, monospace" font-size="${totalFontSize}" font-weight="700">${escHtml(totalText)}</text>
           <text x="${cx}" y="${cy + 13}" text-anchor="middle" fill="#4A4A4A" font-size="9" font-weight="700">${escHtml(curr.code)} SPENT</text>
         </svg>
         <div class="donut-legend">${legendRows}</div>
@@ -189,48 +217,57 @@
     const curr = normCurrency(currency);
     const width = 520;
     const height = 220;
-    const padL = 54;
+    const vals = trends.map((t) => safeNum(t.net));
+    const minVal = Math.min(0, ...vals);
+    const maxVal = Math.max(curr.decimals === 0 ? 10000 : 100, ...vals);
+    const span = Math.max(1, maxVal - minVal);
+    const maxTickLen = Math.max(fmtAxisTick(maxVal).length, fmtAxisTick(minVal).length);
+    const padL = maxTickLen > 6 ? 64 : 54;
     const padR = 16;
     const padT = 18;
     const padB = 34;
     const plotW = width - padL - padR;
     const plotH = height - padT - padB;
 
-    const vals = trends.map((t) => t.net || 0);
-    const minVal = Math.min(0, ...vals);
-    const maxVal = Math.max(curr.decimals === 0 ? 10000 : 100, ...vals);
-    const span = Math.max(1, maxVal - minVal);
-
     const toX = (i) => padL + (trends.length === 1 ? plotW / 2 : (i / (trends.length - 1)) * plotW);
     const toY = (v) => padT + plotH - ((v - minVal) / span) * plotH;
 
     const zeroY = toY(0);
-    const points = trends.map((t, i) => [toX(i), toY(t.net || 0), t]);
+    const points = trends.map((t, i) => [toX(i), toY(safeNum(t.net)), t]);
     const pathD = points.map((p, i) => `${i === 0 ? "M" : "L"} ${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join(" ");
     const areaD = `${pathD} L ${points[points.length - 1][0].toFixed(1)} ${zeroY.toFixed(1)} L ${points[0][0].toFixed(1)} ${zeroY.toFixed(1)} Z`;
 
     const dots = points
       .map(
-        ([x, y, t]) => `
+        ([x, y, t]) => {
+          const netVal = safeNum(t.net);
+          return `
         <rect x="${(x - 3.5).toFixed(1)}" y="${(y - 3.5).toFixed(1)}" width="7" height="7"
-              fill="${(t.net || 0) >= 0 ? "#008000" : "#C00000"}" stroke="#FFFFFF" stroke-width="1.5">
-          <title>${escHtml(t.label)} Net: ${fmtMoney(t.net || 0, curr.decimals)} ${escHtml(curr.code)}</title>
+              fill="${netVal >= 0 ? "#008000" : "#C00000"}" stroke="#FFFFFF" stroke-width="1.5">
+          <title>${escHtml(t.label)} Net: ${fmtMoney(netVal, curr.decimals)} ${escHtml(curr.code)}</title>
         </rect>
-        <text x="${x.toFixed(1)}" y="${height - 10}" text-anchor="middle" fill="#000000" font-size="10">${escHtml(t.label.split(" ")[0])}</text>
-      `
+        <text x="${x.toFixed(1)}" y="${height - 10}" text-anchor="middle" fill="#000000" font-size="10">${escHtml(String(t.label || "").split(" ")[0])}</text>
+      `;
+        }
       )
       .join("");
 
-    const minLabel = minVal < 0
-      ? `<text x="${padL - 8}" y="${(padT + plotH + 3).toFixed(1)}" text-anchor="end" fill="#C00000" font-family="Courier New, monospace" font-size="10">${escHtml(fmtAxisTick(minVal))}</text>`
+    const zeroTextY = zeroY + 4;
+    const maxTextY = padT + 8;
+    const minTextY = padT + plotH + 3;
+    const maxLabel = Math.abs(maxTextY - zeroTextY) >= 12
+      ? `<text x="${padL - 8}" y="${maxTextY.toFixed(1)}" text-anchor="end" fill="#000000" font-family="Courier New, monospace" font-size="10">${escHtml(fmtAxisTick(maxVal))}</text>`
+      : "";
+    const minLabel = minVal < 0 && Math.abs(minTextY - zeroTextY) >= 12
+      ? `<text x="${padL - 8}" y="${minTextY.toFixed(1)}" text-anchor="end" fill="#C00000" font-family="Courier New, monospace" font-size="10">${escHtml(fmtAxisTick(minVal))}</text>`
       : "";
 
     container.innerHTML = `
       <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Net savings trend chart">
         <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="#000000" stroke-width="1" />
         <line x1="${padL}" y1="${zeroY.toFixed(1)}" x2="${width - padR}" y2="${zeroY.toFixed(1)}" stroke="#808080" stroke-dasharray="2,2" />
-        <text x="${padL - 8}" y="${(zeroY + 4).toFixed(1)}" text-anchor="end" fill="#000000" font-family="Courier New, monospace" font-size="10">0</text>
-        <text x="${padL - 8}" y="${(padT + 8).toFixed(1)}" text-anchor="end" fill="#000000" font-family="Courier New, monospace" font-size="10">${escHtml(fmtAxisTick(maxVal))}</text>
+        <text x="${padL - 8}" y="${zeroTextY.toFixed(1)}" text-anchor="end" fill="#000000" font-family="Courier New, monospace" font-size="10">0</text>
+        ${maxLabel}
         ${minLabel}
         <path d="${areaD}" fill="#008080" fill-opacity="0.16" />
         <path d="${pathD}" fill="none" stroke="#000080" stroke-width="2" />

@@ -6,7 +6,6 @@ import calendar
 import csv
 import datetime as dt
 import io
-import json
 import math
 import os
 import re
@@ -18,6 +17,8 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 UNITS_PER_MAJOR = 1000
+MAX_MAJOR_AMOUNT = Decimal("9000000000000")
+MAX_AMOUNT_UNITS = 9_000_000_000_000_000
 MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 DATE_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$")
 HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
@@ -62,6 +63,13 @@ _TX_SELECT_SQL = """
     LEFT JOIN categories c ON c.id = t.category_id
     JOIN accounts a ON a.id = t.account_id
     LEFT JOIN accounts ta ON ta.id = t.to_account_id
+"""
+
+_RECURRING_SELECT_SQL = """
+    SELECT r.*, c.name AS category_name, c.icon AS category_icon, a.name AS account_name
+    FROM recurring_items r
+    LEFT JOIN categories c ON c.id = r.category_id
+    JOIN accounts a ON a.id = r.account_id
 """
 
 
@@ -116,11 +124,13 @@ def current_date_str() -> str:
     return dt.date.today().strftime("%Y-%m-%d")
 
 
-def validate_month(month: Optional[str]) -> str:
-    """Validate YYYY-MM month string or return current month."""
+def validate_month(month: Optional[str], allow_default: bool = False) -> str:
+    """Validate YYYY-MM month string (or 'default' when allowed) or return current month."""
     if not month:
         return current_month_str()
-    if month == "default":
+    if not isinstance(month, str):
+        raise ValueError(f"Invalid month format '{month}'; expected YYYY-MM")
+    if allow_default and month == "default":
         return "default"
     if not MONTH_RE.match(month):
         raise ValueError(f"Invalid month format '{month}'; expected YYYY-MM")
@@ -131,10 +141,41 @@ def validate_date(date_str: Optional[str]) -> str:
     """Validate YYYY-MM-DD date string or return today."""
     if not date_str:
         return current_date_str()
-    if not DATE_RE.match(date_str):
+    if not isinstance(date_str, str) or not DATE_RE.match(date_str):
         raise ValueError(f"Invalid date format '{date_str}'; expected YYYY-MM-DD")
     dt.date.fromisoformat(date_str)
     return date_str
+
+
+def _parse_int_id(raw: Any, field_name: str) -> int:
+    """Parse a positive integer ID, rejecting booleans, floats, and non-numeric values."""
+    if raw is None or isinstance(raw, bool) or isinstance(raw, float):
+        raise ValueError(f"Invalid {field_name}")
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            raise ValueError(f"Invalid {field_name}")
+        raw = s
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid {field_name}") from exc
+    if val <= 0:
+        raise ValueError(f"Invalid {field_name}")
+    return val
+
+
+def _validate_goal_deadline(raw: Any) -> str:
+    """Validate optional goal deadline as YYYY-MM-DD or YYYY-MM."""
+    deadline = _clean_text(raw, 20, "Deadline")
+    if not deadline:
+        return ""
+    if MONTH_RE.match(deadline):
+        return deadline
+    if DATE_RE.match(deadline):
+        dt.date.fromisoformat(deadline)
+        return deadline
+    raise ValueError("Deadline must be formatted as YYYY-MM-DD or YYYY-MM")
 
 
 def _clean_text(value: Any, max_len: int, field_name: str, required: bool = False) -> str:
@@ -144,6 +185,24 @@ def _clean_text(value: Any, max_len: int, field_name: str, required: bool = Fals
     if len(text) > max_len:
         raise ValueError(f"{field_name} must be at most {max_len} characters")
     return text
+
+
+def _require_str(value: Any, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    return value.strip()
+
+
+def _parse_day_of_month(raw_dom: Any, default: int = 1) -> int:
+    if raw_dom in (None, ""):
+        return max(1, min(31, int(default)))
+    if isinstance(raw_dom, (bool, float)):
+        raise ValueError("Invalid day_of_month")
+    try:
+        val = int(raw_dom)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Invalid day_of_month") from exc
+    return max(1, min(31, val))
 
 
 def _validate_hex_color(color: Any, default: str = "#10b981") -> str:
@@ -221,10 +280,15 @@ def amount_to_units(
         raise ValueError(f"Invalid amount: {value!r}") from exc
     if not dec.is_finite():
         raise ValueError("Amount must be finite")
+    if abs(dec) > MAX_MAJOR_AMOUNT:
+        raise ValueError("Amount exceeds maximum supported value")
     dec_places = max(0, min(3, int(decimals)))
     quantum = Decimal("1") if dec_places == 0 else Decimal(f"1e-{dec_places}")
-    rounded = dec.quantize(quantum, rounding=ROUND_HALF_UP)
-    units = int((rounded * Decimal(UNITS_PER_MAJOR)).to_integral_value(rounding=ROUND_HALF_UP))
+    try:
+        rounded = dec.quantize(quantum, rounding=ROUND_HALF_UP)
+        units = int((rounded * Decimal(UNITS_PER_MAJOR)).to_integral_value(rounding=ROUND_HALF_UP))
+    except InvalidOperation as exc:
+        raise ValueError(f"Invalid amount: {value!r}") from exc
     if not allow_negative and units < 0:
         raise ValueError("Amount cannot be negative")
     if not allow_zero and units == 0:
@@ -254,12 +318,15 @@ def format_amount(
     return f"{formatted} {currency_code}" if currency_code else formatted
 
 
-def _connect(db_path: Optional[str] = None) -> sqlite3.Connection:
+def _connect(db_path: Optional[str] = None, immediate: bool = False) -> sqlite3.Connection:
     path = db_path or get_db_path()
     parent = Path(path).parent
     if str(parent) and str(parent) != ".":
         parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=15.0)
+    kwargs: Dict[str, Any] = {"timeout": 15.0}
+    if immediate:
+        kwargs["isolation_level"] = None
+    conn = sqlite3.connect(path, **kwargs)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
     conn.execute("PRAGMA busy_timeout = 15000;")
@@ -267,14 +334,25 @@ def _connect(db_path: Optional[str] = None) -> sqlite3.Connection:
 
 
 @contextmanager
-def get_conn(db_path: Optional[str] = None) -> Iterator[sqlite3.Connection]:
+def get_conn(db_path: Optional[str] = None, immediate: bool = False) -> Iterator[sqlite3.Connection]:
     """Context manager yielding an autocommitting/rolling-back SQLite connection."""
-    conn = _connect(db_path)
+    conn = _connect(db_path, immediate=immediate)
     try:
+        if immediate:
+            conn.execute("BEGIN IMMEDIATE")
         yield conn
-        conn.commit()
+        if immediate:
+            conn.execute("COMMIT")
+        else:
+            conn.commit()
     except Exception:
-        conn.rollback()
+        if immediate:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        else:
+            conn.rollback()
         raise
     finally:
         conn.close()
@@ -324,6 +402,7 @@ CREATE TABLE IF NOT EXISTS transactions (
 
 CREATE INDEX IF NOT EXISTS idx_tx_date ON transactions(tx_date);
 CREATE INDEX IF NOT EXISTS idx_tx_type ON transactions(tx_type);
+CREATE INDEX IF NOT EXISTS idx_tx_date_type ON transactions(tx_date, tx_type);
 CREATE INDEX IF NOT EXISTS idx_tx_account ON transactions(account_id);
 CREATE INDEX IF NOT EXISTS idx_tx_category ON transactions(category_id);
 CREATE INDEX IF NOT EXISTS idx_tx_to_account ON transactions(to_account_id);
@@ -357,7 +436,6 @@ CREATE TABLE IF NOT EXISTS debts (
     total_units INTEGER NOT NULL CHECK (total_units >= 0),
     remaining_units INTEGER NOT NULL CHECK (remaining_units >= 0),
     monthly_payment_units INTEGER NOT NULL DEFAULT 0 CHECK (monthly_payment_units >= 0),
-    interest_rate REAL NOT NULL DEFAULT 0.0,
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'deferred', 'paid')),
     notes TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
@@ -376,6 +454,8 @@ CREATE TABLE IF NOT EXISTS recurring_items (
     last_applied_month TEXT NOT NULL DEFAULT '',
     notes TEXT NOT NULL DEFAULT ''
 );
+
+CREATE INDEX IF NOT EXISTS idx_recurring_account_active ON recurring_items(account_id, is_active);
 
 CREATE TABLE IF NOT EXISTS category_rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -431,6 +511,39 @@ SEED_RULES = {
         "cinema", "movie", "game", "games", "concert", "bowling", "outing",
     ],
 }
+
+
+_V1_COLUMN_RENAMES: Tuple[Tuple[str, str, str], ...] = (
+    ("accounts", "initial_balance_fils", "initial_balance_units"),
+    ("transactions", "amount_fils", "amount_units"),
+    ("budgets", "limit_fils", "limit_units"),
+    ("goals", "target_fils", "target_units"),
+    ("goals", "current_fils", "current_units"),
+    ("goals", "monthly_contribution_fils", "monthly_contribution_units"),
+    ("debts", "total_fils", "total_units"),
+    ("debts", "remaining_fils", "remaining_units"),
+    ("debts", "monthly_payment_fils", "monthly_payment_units"),
+    ("recurring_items", "amount_fils", "amount_units"),
+)
+
+
+def _migrate_v1_columns(conn: sqlite3.Connection) -> None:
+    """Rename legacy v1 `*_fils` SQL columns/settings to v2 `*_units` if present."""
+    cols_cache: Dict[str, set[str]] = {}
+    for table, old_col, new_col in _V1_COLUMN_RENAMES:
+        if table not in cols_cache:
+            cols_cache[table] = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        cols = cols_cache[table]
+        if old_col in cols and new_col not in cols:
+            conn.execute(f"ALTER TABLE {table} RENAME COLUMN {old_col} TO {new_col}")
+            cols.remove(old_col)
+            cols.add(new_col)
+    if conn.execute("SELECT 1 FROM settings WHERE key = 'planned_monthly_income_fils'").fetchone():
+        conn.execute(
+            "UPDATE OR IGNORE settings SET key = 'planned_monthly_income_units' "
+            "WHERE key = 'planned_monthly_income_fils'"
+        )
+        conn.execute("DELETE FROM settings WHERE key = 'planned_monthly_income_fils'")
 
 
 def init_db(db_path: Optional[str] = None, currency: Optional[str] = None) -> None:
@@ -494,6 +607,7 @@ def init_db(db_path: Optional[str] = None, currency: Optional[str] = None) -> No
                         (kw.lower(), cid),
                     )
         else:
+            _migrate_v1_columns(conn)
             existing_secret = conn.execute(
                 "SELECT value FROM settings WHERE key = 'session_secret'"
             ).fetchone()
@@ -505,6 +619,16 @@ def init_db(db_path: Optional[str] = None, currency: Optional[str] = None) -> No
             rec_cols = {r["name"] for r in conn.execute("PRAGMA table_info(recurring_items)").fetchall()}
             if "start_date" not in rec_cols:
                 conn.execute("ALTER TABLE recurring_items ADD COLUMN start_date TEXT NOT NULL DEFAULT ''")
+
+
+def _find_account_id(conn: sqlite3.Connection, preferred_name: str, acc_type: str, fallback_any: bool = False) -> Optional[int]:
+    row = (
+        conn.execute("SELECT id FROM accounts WHERE name = ?", (preferred_name,)).fetchone()
+        or conn.execute("SELECT id FROM accounts WHERE type = ? ORDER BY id ASC LIMIT 1", (acc_type,)).fetchone()
+    )
+    if not row and fallback_any:
+        row = conn.execute("SELECT id FROM accounts ORDER BY id ASC LIMIT 1").fetchone()
+    return int(row["id"]) if row else None
 
 
 def apply_user_onboarding(data: Dict[str, Any], db_path: Optional[str] = None) -> None:
@@ -519,7 +643,7 @@ def apply_user_onboarding(data: Dict[str, Any], db_path: Optional[str] = None) -
         raise ValueError("fixed_bills must be a list")
 
     bills_added = False
-    with get_conn(db_path) as conn:
+    with get_conn(db_path, immediate=True) as conn:
         if data.get("currency"):
             curr_code = validate_currency(data.get("currency"))
             conn.execute(
@@ -530,24 +654,31 @@ def apply_user_onboarding(data: Dict[str, Any], db_path: Optional[str] = None) -
         curr = _conn_currency(conn)
         dec = curr["decimals"]
 
-        if bank_raw is not None and str(bank_raw).strip() != "":
+        bank_id = _find_account_id(conn, "Bank Account", "bank", fallback_any=True)
+        cash_id = _find_account_id(conn, "Cash", "cash", fallback_any=False)
+
+        if bank_raw is not None and str(bank_raw).strip() != "" and bank_id is not None:
             bank_units = amount_to_units(bank_raw, allow_zero=True, decimals=dec)
             conn.execute(
-                "UPDATE accounts SET initial_balance_units = ? WHERE name = 'Bank Account'",
-                (bank_units,),
+                "UPDATE accounts SET initial_balance_units = ? WHERE id = ?",
+                (bank_units, bank_id),
             )
-        if cash_raw is not None and str(cash_raw).strip() != "":
+        if cash_raw is not None and str(cash_raw).strip() != "" and cash_id is not None:
             cash_units = amount_to_units(cash_raw, allow_zero=True, decimals=dec)
             conn.execute(
-                "UPDATE accounts SET initial_balance_units = ? WHERE name = 'Cash'",
-                (cash_units,),
+                "UPDATE accounts SET initial_balance_units = ? WHERE id = ?",
+                (cash_units, cash_id),
             )
 
-        bank_row = conn.execute("SELECT id FROM accounts WHERE name = 'Bank Account'").fetchone()
-        bank_id = bank_row["id"] if bank_row else None
-        salary_row = conn.execute("SELECT id FROM categories WHERE name = 'Salary'").fetchone()
+        salary_row = (
+            conn.execute("SELECT id FROM categories WHERE name = 'Salary'").fetchone()
+            or conn.execute("SELECT id FROM categories WHERE kind = 'income' ORDER BY sort_order ASC, id ASC LIMIT 1").fetchone()
+        )
         salary_cat_id = salary_row["id"] if salary_row else None
-        bills_row = conn.execute("SELECT id FROM categories WHERE name = 'Bills and subscriptions'").fetchone()
+        bills_row = (
+            conn.execute("SELECT id FROM categories WHERE name = 'Bills and subscriptions'").fetchone()
+            or conn.execute("SELECT id FROM categories WHERE kind = 'expense' ORDER BY sort_order ASC, id ASC LIMIT 1").fetchone()
+        )
         bills_cat_id = bills_row["id"] if bills_row else None
         default_start = f"{current_month_str()}-01"
 
@@ -559,7 +690,7 @@ def apply_user_onboarding(data: Dict[str, Any], db_path: Optional[str] = None) -
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                     (str(income_units),),
                 )
-                if bank_id:
+                if bank_id is not None:
                     conn.execute(
                         """
                         INSERT INTO recurring_items
@@ -583,7 +714,7 @@ def apply_user_onboarding(data: Dict[str, Any], db_path: Optional[str] = None) -
                 dom = max(1, min(31, int(bill.get("day_of_month") or 1)))
             except (ValueError, TypeError):
                 dom = 1
-            if bank_id:
+            if bank_id is not None:
                 conn.execute(
                     """
                     INSERT INTO recurring_items
@@ -594,8 +725,8 @@ def apply_user_onboarding(data: Dict[str, Any], db_path: Optional[str] = None) -
                 )
                 bills_added = True
 
-    if bills_added:
-        sync_budgets_from_recurring(db_path=db_path)
+        if bills_added:
+            _sync_budgets_from_recurring_conn(conn)
 
 
 def get_setting(key: str, default: Optional[str] = None, db_path: Optional[str] = None) -> Optional[str]:
@@ -637,6 +768,41 @@ def get_all_settings(db_path: Optional[str] = None) -> Dict[str, Any]:
     }
 
 
+def update_settings(data: Dict[str, Any], db_path: Optional[str] = None) -> Dict[str, Any]:
+    """Atomically validate and update user ledger settings."""
+    if not isinstance(data, dict):
+        raise ValueError("Settings payload must be a JSON object")
+    with get_conn(db_path, immediate=True) as conn:
+        rows = conn.execute("SELECT key, value FROM settings").fetchall()
+        raw = {r["key"]: r["value"] for r in rows}
+        curr = get_currency_info(raw.get("currency"))
+        dec = curr["decimals"]
+        updates: List[Tuple[str, str]] = []
+
+        if "currency" in data and data["currency"]:
+            code = validate_currency(data["currency"])
+            dec = get_currency_info(code)["decimals"]
+            updates.append(("currency", code))
+
+        if "planned_monthly_income" in data:
+            units = amount_to_units(
+                data["planned_monthly_income"],
+                allow_zero=True,
+                decimals=dec,
+            )
+            updates.append(("planned_monthly_income_units", str(units)))
+
+        if "auto_post_recurring" in data:
+            updates.append(("auto_post_recurring", "1" if data["auto_post_recurring"] else "0"))
+
+        for key, val in updates:
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, val),
+            )
+    return get_all_settings(db_path=db_path)
+
+
 def _compute_account_rows(
     conn: sqlite3.Connection,
     include_inactive: bool = False,
@@ -648,11 +814,28 @@ def _compute_account_rows(
         f"""
         SELECT
             a.id, a.name, a.type, a.initial_balance_units, a.is_active, a.created_at,
-            COALESCE((SELECT SUM(t.amount_units) FROM transactions t WHERE t.account_id = a.id AND t.tx_type = 'income'), 0) AS total_in,
-            COALESCE((SELECT SUM(t.amount_units) FROM transactions t WHERE t.account_id = a.id AND t.tx_type = 'expense'), 0) AS total_out,
-            COALESCE((SELECT SUM(t.amount_units) FROM transactions t WHERE t.to_account_id = a.id AND t.tx_type = 'transfer'), 0) AS transfer_in,
-            COALESCE((SELECT SUM(t.amount_units) FROM transactions t WHERE t.account_id = a.id AND t.tx_type = 'transfer'), 0) AS transfer_out
+            COALESCE(src.total_in, 0) AS total_in,
+            COALESCE(src.total_out, 0) AS total_out,
+            COALESCE(dst.transfer_in, 0) AS transfer_in,
+            COALESCE(src.transfer_out, 0) AS transfer_out
         FROM accounts a
+        LEFT JOIN (
+            SELECT
+                account_id,
+                COALESCE(SUM(CASE WHEN tx_type = 'income' THEN amount_units ELSE 0 END), 0) AS total_in,
+                COALESCE(SUM(CASE WHEN tx_type = 'expense' THEN amount_units ELSE 0 END), 0) AS total_out,
+                COALESCE(SUM(CASE WHEN tx_type = 'transfer' THEN amount_units ELSE 0 END), 0) AS transfer_out
+            FROM transactions
+            GROUP BY account_id
+        ) src ON src.account_id = a.id
+        LEFT JOIN (
+            SELECT
+                to_account_id,
+                COALESCE(SUM(amount_units), 0) AS transfer_in
+            FROM transactions
+            WHERE tx_type = 'transfer' AND to_account_id IS NOT NULL
+            GROUP BY to_account_id
+        ) dst ON dst.to_account_id = a.id
         {where}
         ORDER BY a.id ASC
         """
@@ -689,11 +872,12 @@ def list_accounts(include_inactive: bool = False, db_path: Optional[str] = None)
 
 def create_account(data: Dict[str, Any], db_path: Optional[str] = None) -> Dict[str, Any]:
     name = _clean_text(data.get("name"), 100, "Account name", required=True)
-    acc_type = (data.get("type") or "bank").strip().lower()
+    raw_type = data.get("type")
+    acc_type = _require_str(raw_type, "Account type").lower() if raw_type not in (None, "") else "bank"
     if acc_type not in VALID_ACCOUNT_TYPES:
         raise ValueError(f"Invalid account type '{acc_type}'")
     now = dt.datetime.now().isoformat(timespec="seconds")
-    with get_conn(db_path) as conn:
+    with get_conn(db_path, immediate=True) as conn:
         dec = _conn_currency(conn)["decimals"]
         initial_units = amount_to_units(
             data.get("initial_balance", 0),
@@ -701,34 +885,45 @@ def create_account(data: Dict[str, Any], db_path: Optional[str] = None) -> Dict[
             allow_zero=True,
             decimals=dec,
         )
-        cur = conn.execute(
-            "INSERT INTO accounts (name, type, initial_balance_units, is_active, created_at) VALUES (?, ?, ?, 1, ?)",
-            (name, acc_type, initial_units, now),
-        )
+        try:
+            cur = conn.execute(
+                "INSERT INTO accounts (name, type, initial_balance_units, is_active, created_at) VALUES (?, ?, ?, 1, ?)",
+                (name, acc_type, initial_units, now),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ConflictError("An account with this name already exists") from exc
         acc_id = cur.lastrowid
         return [a for a in _compute_account_rows(conn, include_inactive=True, decimals=dec) if a["id"] == acc_id][0]
 
 
 def update_account(account_id: int, data: Dict[str, Any], db_path: Optional[str] = None) -> Dict[str, Any]:
-    with get_conn(db_path) as conn:
+    with get_conn(db_path, immediate=True) as conn:
         existing = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
         if not existing:
             raise NotFoundError(f"Account {account_id} not found")
         name = _clean_text(data["name"] if "name" in data else existing["name"], 100, "Account name", required=True)
-        acc_type = (data.get("type") if "type" in data else existing["type"]).strip().lower()
+        raw_type = data["type"] if "type" in data else existing["type"]
+        acc_type = _require_str(raw_type, "Account type").lower()
         if acc_type not in VALID_ACCOUNT_TYPES:
             raise ValueError(f"Invalid account type '{acc_type}'")
         is_active = int(bool(data["is_active"])) if "is_active" in data else existing["is_active"]
-        conn.execute(
-            "UPDATE accounts SET name = ?, type = ?, is_active = ? WHERE id = ?",
-            (name, acc_type, is_active, account_id),
-        )
+        if existing["is_active"] and not is_active:
+            active_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM accounts WHERE is_active = 1").fetchone()["cnt"]
+            if active_cnt <= 1:
+                raise ValueError("Cannot deactivate the last active account")
+        try:
+            conn.execute(
+                "UPDATE accounts SET name = ?, type = ?, is_active = ? WHERE id = ?",
+                (name, acc_type, is_active, account_id),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ConflictError("An account with this name already exists") from exc
         return [a for a in _compute_account_rows(conn, include_inactive=True) if a["id"] == account_id][0]
 
 
 def delete_account(account_id: int, db_path: Optional[str] = None) -> None:
     """Delete an unused account; raise ConflictError if referenced by transactions or recurring items."""
-    with get_conn(db_path) as conn:
+    with get_conn(db_path, immediate=True) as conn:
         existing = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
         if not existing:
             raise NotFoundError(f"Account {account_id} not found")
@@ -750,8 +945,7 @@ def delete_account(account_id: int, db_path: Optional[str] = None) -> None:
 
 
 def reconcile_account_balance(account_id: int, target_balance: Any, db_path: Optional[str] = None) -> Dict[str, Any]:
-    with get_conn(db_path) as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with get_conn(db_path, immediate=True) as conn:
         dec = _conn_currency(conn)["decimals"]
         target_units = amount_to_units(target_balance, allow_negative=True, allow_zero=True, decimals=dec)
         matches = [a for a in _compute_account_rows(conn, include_inactive=True, decimals=dec) if a["id"] == account_id]
@@ -760,6 +954,8 @@ def reconcile_account_balance(account_id: int, target_balance: Any, db_path: Opt
         acc = matches[0]
         delta = target_units - acc["balance_units"]
         new_initial = acc["initial_balance_units"] + delta
+        if abs(new_initial) > MAX_AMOUNT_UNITS:
+            raise ValueError("Reconciled balance exceeds maximum supported value")
         conn.execute(
             "UPDATE accounts SET initial_balance_units = ? WHERE id = ?",
             (new_initial, account_id),
@@ -780,18 +976,22 @@ def list_categories(kind: Optional[str] = None, db_path: Optional[str] = None) -
 
 def create_category(data: Dict[str, Any], db_path: Optional[str] = None) -> Dict[str, Any]:
     name = _clean_text(data.get("name"), 100, "Category name", required=True)
-    kind = (data.get("kind") or "expense").strip().lower()
+    raw_kind = data.get("kind")
+    kind = _require_str(raw_kind, "Category kind").lower() if raw_kind not in (None, "") else "expense"
     if kind not in ("expense", "income"):
         raise ValueError("Category kind must be 'expense' or 'income'")
     color = _validate_hex_color(data.get("color"), "#10b981")
     icon = _clean_text(data.get("icon") or "•", 12, "Icon") or "•"
-    with get_conn(db_path) as conn:
+    with get_conn(db_path, immediate=True) as conn:
         dec = _conn_currency(conn)["decimals"]
         max_order = conn.execute("SELECT COALESCE(MAX(sort_order), 0) AS m FROM categories").fetchone()["m"]
-        cur = conn.execute(
-            "INSERT INTO categories (name, kind, color, icon, sort_order) VALUES (?, ?, ?, ?, ?)",
-            (name, kind, color, icon, max_order + 1),
-        )
+        try:
+            cur = conn.execute(
+                "INSERT INTO categories (name, kind, color, icon, sort_order) VALUES (?, ?, ?, ?, ?)",
+                (name, kind, color, icon, max_order + 1),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ConflictError("A category with this name already exists") from exc
         cid = cur.lastrowid
         if kind == "expense":
             limit_units = amount_to_units(data.get("default_limit", 0), allow_zero=True, decimals=dec)
@@ -803,20 +1003,39 @@ def create_category(data: Dict[str, Any], db_path: Optional[str] = None) -> Dict
 
 
 def update_category(cat_id: int, data: Dict[str, Any], db_path: Optional[str] = None) -> Dict[str, Any]:
-    name = _clean_text(data.get("name"), 100, "Category name", required=True)
-    kind = (data.get("kind") or "expense").strip().lower()
-    if kind not in ("expense", "income"):
-        raise ValueError("Category kind must be 'expense' or 'income'")
-    color = _validate_hex_color(data.get("color"), "#10b981")
-    icon = _clean_text(data.get("icon") or "•", 12, "Icon") or "•"
-    with get_conn(db_path) as conn:
+    with get_conn(db_path, immediate=True) as conn:
         existing = conn.execute("SELECT * FROM categories WHERE id = ?", (cat_id,)).fetchone()
         if not existing:
             raise NotFoundError(f"Category {cat_id} not found")
-        conn.execute(
-            "UPDATE categories SET name = ?, kind = ?, color = ?, icon = ? WHERE id = ?",
-            (name, kind, color, icon, cat_id),
-        )
+        name = _clean_text(data["name"] if "name" in data else existing["name"], 100, "Category name", required=True)
+        raw_kind = data["kind"] if "kind" in data and data["kind"] is not None else existing["kind"]
+        kind = str(raw_kind).strip().lower()
+        if kind not in ("expense", "income"):
+            raise ValueError("Category kind must be 'expense' or 'income'")
+        if kind != existing["kind"]:
+            tx_ref = conn.execute("SELECT 1 FROM transactions WHERE category_id = ? LIMIT 1", (cat_id,)).fetchone()
+            rec_ref = conn.execute("SELECT 1 FROM recurring_items WHERE category_id = ? LIMIT 1", (cat_id,)).fetchone()
+            if tx_ref or rec_ref:
+                raise ValueError("Cannot change category kind while transactions or recurring items use it")
+        color = _validate_hex_color(data["color"] if "color" in data else existing["color"], existing["color"])
+        icon_raw = data["icon"] if "icon" in data else existing["icon"]
+        icon = _clean_text(icon_raw or "•", 12, "Icon") or "•"
+        if "sort_order" in data and data["sort_order"] is not None:
+            if isinstance(data["sort_order"], bool) or isinstance(data["sort_order"], float):
+                raise ValueError("Invalid sort_order")
+            try:
+                sort_order = int(data["sort_order"])
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Invalid sort_order") from exc
+        else:
+            sort_order = int(existing["sort_order"])
+        try:
+            conn.execute(
+                "UPDATE categories SET name = ?, kind = ?, color = ?, icon = ?, sort_order = ? WHERE id = ?",
+                (name, kind, color, icon, sort_order, cat_id),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ConflictError("A category with this name already exists") from exc
         if kind == "expense":
             conn.execute(
                 "INSERT OR IGNORE INTO budgets (month, category_id, limit_units) VALUES ('default', ?, 0)",
@@ -857,13 +1076,14 @@ def list_rules(db_path: Optional[str] = None) -> List[Dict[str, Any]]:
 
 def create_rule(keyword: str, category_id: int, db_path: Optional[str] = None) -> Dict[str, Any]:
     kw = _clean_text(keyword, 80, "Keyword", required=True).lower()
-    with get_conn(db_path) as conn:
-        cat = conn.execute("SELECT id, name, kind, icon FROM categories WHERE id = ?", (category_id,)).fetchone()
+    cid = _parse_int_id(category_id, "category_id")
+    with get_conn(db_path, immediate=True) as conn:
+        cat = conn.execute("SELECT id, name, kind, icon FROM categories WHERE id = ?", (cid,)).fetchone()
         if not cat:
             raise ValueError("Selected category does not exist")
         conn.execute(
             "INSERT INTO category_rules (keyword, category_id) VALUES (?, ?) ON CONFLICT(keyword) DO UPDATE SET category_id = excluded.category_id",
-            (kw, category_id),
+            (kw, cid),
         )
         row = conn.execute(
             """
@@ -925,23 +1145,38 @@ def list_transactions(
         params.extend([m_start, m_end])
     if category_id is not None:
         clauses.append("t.category_id = ?")
-        params.append(int(category_id))
+        params.append(_parse_int_id(category_id, "category_id"))
     if account_id is not None:
+        aid = _parse_int_id(account_id, "account_id")
         clauses.append("(t.account_id = ? OR t.to_account_id = ?)")
-        params.extend([int(account_id), int(account_id)])
+        params.extend([aid, aid])
     if tx_type in ("expense", "income", "transfer"):
         clauses.append("t.tx_type = ?")
         params.append(tx_type)
-    if query:
-        q = f"%{query.strip().lower()}%"
+    if query and query.strip():
+        escaped = (
+            query.strip()
+            .lower()
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        q = f"%{escaped}%"
         clauses.append(
-            "(LOWER(t.description) LIKE ? OR LOWER(COALESCE(c.name, '')) LIKE ? "
-            "OR LOWER(a.name) LIKE ? OR LOWER(COALESCE(ta.name, '')) LIKE ?)"
+            "(LOWER(t.description) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(c.name, '')) LIKE ? ESCAPE '\\' "
+            "OR LOWER(a.name) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(ta.name, '')) LIKE ? ESCAPE '\\')"
         )
         params.extend([q, q, q, q])
 
+    if isinstance(limit, bool):
+        raise ValueError("Invalid limit")
+    try:
+        safe_limit = max(1, min(10_000, int(limit)))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Invalid limit") from exc
+
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    params.append(int(limit))
+    params.append(safe_limit)
     with get_conn(db_path) as conn:
         dec = _conn_currency(conn)["decimals"]
         rows = conn.execute(
@@ -960,13 +1195,22 @@ def _validate_tx_payload(
     conn: sqlite3.Connection,
     data: Dict[str, Any],
     decimals: int,
+    *,
+    preserved_amount_units: Optional[int] = None,
+    preserve_existing_category: bool = False,
+    existing_category_id: Optional[int] = None,
+    auto_categorize: bool = True,
 ) -> Tuple[str, int, str, Optional[int], int, Optional[int], str]:
-    tx_type = (data.get("tx_type") or "expense").strip().lower()
+    raw_tx_type = data.get("tx_type")
+    tx_type = _require_str(raw_tx_type, "tx_type").lower() if raw_tx_type not in (None, "") else "expense"
     if tx_type not in ("expense", "income", "transfer"):
         raise ValueError("tx_type must be 'expense', 'income', or 'transfer'")
-    amount_units = amount_to_units(data.get("amount"), allow_negative=False, allow_zero=False, decimals=decimals)
+    if preserved_amount_units is not None:
+        amount_units = preserved_amount_units
+    else:
+        amount_units = amount_to_units(data.get("amount"), allow_negative=False, allow_zero=False, decimals=decimals)
     tx_date = validate_date(data.get("tx_date"))
-    account_id = int(data.get("account_id") or 0)
+    account_id = _parse_int_id(data.get("account_id"), "account_id")
     if not conn.execute("SELECT id FROM accounts WHERE id = ?", (account_id,)).fetchone():
         raise ValueError("Invalid account_id")
 
@@ -976,31 +1220,35 @@ def _validate_tx_payload(
 
     if tx_type == "transfer":
         raw_to = data.get("to_account_id")
-        if not raw_to:
+        if raw_to is None or raw_to == 0 or (isinstance(raw_to, str) and not raw_to.strip()):
             raise ValueError("Destination account is required for transfers")
-        to_account_id = int(raw_to)
+        to_account_id = _parse_int_id(raw_to, "to_account_id")
         if to_account_id == account_id:
             raise ValueError("Source and destination accounts must be different")
         if not conn.execute("SELECT id FROM accounts WHERE id = ?", (to_account_id,)).fetchone():
             raise ValueError("Invalid destination account")
     else:
-        raw_cid = data.get("category_id")
-        if raw_cid is not None and str(raw_cid).strip() != "":
-            cat = conn.execute("SELECT id, kind FROM categories WHERE id = ?", (int(raw_cid),)).fetchone()
-            if not cat:
-                raise ValueError("Invalid category_id")
-            if cat["kind"] != tx_type:
-                raise ValueError(f"Category kind does not match transaction type '{tx_type}'")
-            category_id = int(raw_cid)
+        if preserve_existing_category:
+            category_id = existing_category_id
         else:
-            matched = suggest_category_conn(conn, description, tx_type)
-            if matched:
-                category_id = matched["category_id"]
-            else:
-                fallback_name = "Other expenses" if tx_type == "expense" else "Other Income"
-                fb = conn.execute("SELECT id FROM categories WHERE name = ?", (fallback_name,)).fetchone()
-                if fb:
-                    category_id = fb["id"]
+            raw_cid = data.get("category_id")
+            if raw_cid is not None and str(raw_cid).strip() != "":
+                cid = _parse_int_id(raw_cid, "category_id")
+                cat = conn.execute("SELECT id, kind FROM categories WHERE id = ?", (cid,)).fetchone()
+                if not cat:
+                    raise ValueError("Invalid category_id")
+                if cat["kind"] != tx_type:
+                    raise ValueError(f"Category kind does not match transaction type '{tx_type}'")
+                category_id = cid
+            elif auto_categorize:
+                matched = suggest_category_conn(conn, description, tx_type)
+                if matched:
+                    category_id = matched["category_id"]
+                else:
+                    fallback_name = "Other expenses" if tx_type == "expense" else "Other Income"
+                    fb = conn.execute("SELECT id FROM categories WHERE name = ?", (fallback_name,)).fetchone()
+                    if fb:
+                        category_id = fb["id"]
     return tx_type, amount_units, tx_date, category_id, account_id, to_account_id, description
 
 
@@ -1030,9 +1278,26 @@ def suggest_category_conn(conn: sqlite3.Connection, description: str, tx_type: s
     return None
 
 
+def _recalc_recurring_last_applied(conn: sqlite3.Connection, recurring_id: Optional[int]) -> None:
+    """Recompute `last_applied_month` for a recurring item from its remaining transactions."""
+    if recurring_id is None:
+        return
+    conn.execute(
+        """
+        UPDATE recurring_items
+        SET last_applied_month = COALESCE(
+            (SELECT MAX(substr(tx_date, 1, 7)) FROM transactions WHERE recurring_id = ?),
+            ''
+        )
+        WHERE id = ?
+        """,
+        (recurring_id, recurring_id),
+    )
+
+
 def create_transaction(data: Dict[str, Any], db_path: Optional[str] = None) -> Dict[str, Any]:
     now = dt.datetime.now().isoformat(timespec="seconds")
-    with get_conn(db_path) as conn:
+    with get_conn(db_path, immediate=True) as conn:
         dec = _conn_currency(conn)["decimals"]
         tx_type, amount_units, tx_date, category_id, account_id, to_account_id, description = _validate_tx_payload(
             conn, data, dec
@@ -1051,22 +1316,37 @@ def create_transaction(data: Dict[str, Any], db_path: Optional[str] = None) -> D
 
 
 def update_transaction(tx_id: int, data: Dict[str, Any], db_path: Optional[str] = None) -> Dict[str, Any]:
-    with get_conn(db_path) as conn:
+    with get_conn(db_path, immediate=True) as conn:
         dec = _conn_currency(conn)["decimals"]
         existing = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
         if not existing:
             raise NotFoundError(f"Transaction {tx_id} not found")
-        merged = {
-            "tx_type": data.get("tx_type", existing["tx_type"]),
-            "amount": data.get("amount", units_to_float(existing["amount_units"], decimals=dec)),
+        new_tx_type = data["tx_type"] if "tx_type" in data else existing["tx_type"]
+        tx_type_norm = _require_str(new_tx_type, "tx_type").lower() if new_tx_type not in (None, "") else "expense"
+        if "tx_type" in data and data["tx_type"] in (None, ""):
+            raise ValueError("tx_type must be 'expense', 'income', or 'transfer'")
+        preserved_amount = int(existing["amount_units"]) if "amount" not in data else None
+        preserve_cat = ("category_id" not in data) and (tx_type_norm == existing["tx_type"])
+        auto_cat = ("category_id" not in data) and (tx_type_norm != existing["tx_type"])
+        merged: Dict[str, Any] = {
+            "tx_type": new_tx_type,
             "tx_date": data.get("tx_date", existing["tx_date"]),
-            "category_id": data.get("category_id", existing["category_id"]),
             "account_id": data.get("account_id", existing["account_id"]),
             "to_account_id": data.get("to_account_id", existing["to_account_id"]),
             "description": data.get("description", existing["description"]),
         }
+        if "amount" in data:
+            merged["amount"] = data["amount"]
+        if "category_id" in data:
+            merged["category_id"] = data["category_id"]
         tx_type, amount_units, tx_date, category_id, account_id, to_account_id, description = _validate_tx_payload(
-            conn, merged, dec
+            conn,
+            merged,
+            dec,
+            preserved_amount_units=preserved_amount,
+            preserve_existing_category=preserve_cat,
+            existing_category_id=existing["category_id"],
+            auto_categorize=auto_cat,
         )
         try:
             conn.execute(
@@ -1081,45 +1361,25 @@ def update_transaction(tx_id: int, data: Dict[str, Any], db_path: Optional[str] 
             raise ValueError("A recurring transaction already exists for this item in the target month") from exc
         recurring_id = existing["recurring_id"]
         if recurring_id is not None and tx_date[:7] != existing["tx_date"][:7]:
-            conn.execute(
-                """
-                UPDATE recurring_items
-                SET last_applied_month = COALESCE(
-                    (SELECT MAX(substr(tx_date, 1, 7)) FROM transactions WHERE recurring_id = ?),
-                    ''
-                )
-                WHERE id = ?
-                """,
-                (recurring_id, recurring_id),
-            )
+            _recalc_recurring_last_applied(conn, recurring_id)
         row = conn.execute(f"{_TX_SELECT_SQL} WHERE t.id = ?", (tx_id,)).fetchone()
         return _format_tx_row(row, decimals=dec)
 
 
 def delete_transaction(tx_id: int, db_path: Optional[str] = None) -> None:
-    with get_conn(db_path) as conn:
+    with get_conn(db_path, immediate=True) as conn:
         existing = conn.execute("SELECT recurring_id FROM transactions WHERE id = ?", (tx_id,)).fetchone()
         if not existing:
             raise NotFoundError(f"Transaction {tx_id} not found")
         recurring_id = existing["recurring_id"]
         conn.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
-        if recurring_id is not None:
-            conn.execute(
-                """
-                UPDATE recurring_items
-                SET last_applied_month = COALESCE(
-                    (SELECT MAX(substr(tx_date, 1, 7)) FROM transactions WHERE recurring_id = ?),
-                    ''
-                )
-                WHERE id = ?
-                """,
-                (recurring_id, recurring_id),
-            )
+        _recalc_recurring_last_applied(conn, recurring_id)
 
 
 def _compute_budgets_conn(conn: sqlite3.Connection, month: str) -> Dict[str, Any]:
     curr = _conn_currency(conn)
     dec = curr["decimals"]
+    is_default_view = month == "default"
     planned_row = conn.execute(
         "SELECT value FROM settings WHERE key = 'planned_monthly_income_units'"
     ).fetchone()
@@ -1132,20 +1392,34 @@ def _compute_budgets_conn(conn: sqlite3.Connection, month: str) -> Dict[str, Any
     default_rows = conn.execute("SELECT category_id, limit_units FROM budgets WHERE month = 'default'").fetchall()
     default_map = {r["category_id"]: int(r["limit_units"]) for r in default_rows}
 
-    override_rows = conn.execute("SELECT category_id, limit_units FROM budgets WHERE month = ?", (month,)).fetchall()
-    override_map = {r["category_id"]: int(r["limit_units"]) for r in override_rows}
+    if is_default_view:
+        override_map: Dict[int, int] = {}
+        spent_map: Dict[int, int] = {}
+        uncategorized_spent = 0
+    else:
+        override_rows = conn.execute("SELECT category_id, limit_units FROM budgets WHERE month = ?", (month,)).fetchall()
+        override_map = {r["category_id"]: int(r["limit_units"]) for r in override_rows}
 
-    m_start, m_end = _month_bounds(month)
-    spent_rows = conn.execute(
-        """
-        SELECT category_id, COALESCE(SUM(amount_units), 0) AS spent_units
-        FROM transactions
-        WHERE tx_type = 'expense' AND tx_date >= ? AND tx_date < ?
-        GROUP BY category_id
-        """,
-        (m_start, m_end),
-    ).fetchall()
-    spent_map = {r["category_id"]: int(r["spent_units"]) for r in spent_rows if r["category_id"] is not None}
+        m_start, m_end = _month_bounds(month)
+        spent_rows = conn.execute(
+            """
+            SELECT category_id, COALESCE(SUM(amount_units), 0) AS spent_units
+            FROM transactions
+            WHERE tx_type = 'expense' AND tx_date >= ? AND tx_date < ?
+            GROUP BY category_id
+            """,
+            (m_start, m_end),
+        ).fetchall()
+        expense_cat_ids = {c["id"] for c in cats}
+        spent_map = {}
+        uncategorized_spent = 0
+        for r in spent_rows:
+            cid = r["category_id"]
+            amt = int(r["spent_units"])
+            if cid is not None and cid in expense_cat_ids:
+                spent_map[cid] = spent_map.get(cid, 0) + amt
+            else:
+                uncategorized_spent += amt
 
     items: List[Dict[str, Any]] = []
     total_planned_units = 0
@@ -1160,7 +1434,7 @@ def _compute_budgets_conn(conn: sqlite3.Connection, month: str) -> Dict[str, Any
         remaining_units = limit_units - spent_units
         if limit_units > 0:
             utilization_pct = round((spent_units / limit_units) * 100.0, 1)
-            if spent_units > limit_units or utilization_pct >= 100.0:
+            if spent_units > limit_units:
                 status = "exceeded"
             elif utilization_pct >= 80.0:
                 status = "warning"
@@ -1194,6 +1468,29 @@ def _compute_budgets_conn(conn: sqlite3.Connection, month: str) -> Dict[str, Any
         if status in ("warning", "exceeded"):
             warnings.append(item)
 
+    if uncategorized_spent > 0:
+        items.append(
+            {
+                "category_id": None,
+                "category_name": "Uncategorized",
+                "color": "#6b7280",
+                "icon": "•",
+                "limit_units": 0,
+                "limit": 0.0,
+                "limit_formatted": format_amount(0, decimals=dec),
+                "spent_units": uncategorized_spent,
+                "spent": units_to_float(uncategorized_spent, decimals=dec),
+                "spent_formatted": format_amount(uncategorized_spent, decimals=dec),
+                "remaining_units": -uncategorized_spent,
+                "remaining": units_to_float(-uncategorized_spent, decimals=dec),
+                "remaining_formatted": format_amount(-uncategorized_spent, decimals=dec),
+                "utilization_pct": 0.0,
+                "status": "unbudgeted",
+                "is_month_override": False,
+            }
+        )
+        total_spent_units += uncategorized_spent
+
     realistic_savings_units = planned_income_units - total_planned_units
     savings_capacity_pct = (
         round((realistic_savings_units / planned_income_units) * 100.0, 1)
@@ -1209,7 +1506,7 @@ def _compute_budgets_conn(conn: sqlite3.Connection, month: str) -> Dict[str, Any
 
     return {
         "month": month,
-        "month_label": month_label(month),
+        "month_label": "Default Template" if is_default_view else month_label(month),
         "currency": curr["code"],
         "currency_symbol": curr["symbol"],
         "currency_decimals": dec,
@@ -1237,26 +1534,21 @@ def _compute_budgets_conn(conn: sqlite3.Connection, month: str) -> Dict[str, Any
 
 
 def get_budgets(month: Optional[str] = None, db_path: Optional[str] = None) -> Dict[str, Any]:
-    m = validate_month(month)
-    if m == "default":
-        m = current_month_str()
+    m = validate_month(month, allow_default=True)
     with get_conn(db_path) as conn:
         return _compute_budgets_conn(conn, m)
 
 
 def update_budgets(month: str, entries: List[Dict[str, Any]], db_path: Optional[str] = None) -> Dict[str, Any]:
-    target_month = validate_month(month)
+    target_month = validate_month(month, allow_default=True)
     if not isinstance(entries, list) or not entries:
         raise ValueError("Budget entries list is required")
-    with get_conn(db_path) as conn:
+    with get_conn(db_path, immediate=True) as conn:
         dec = _conn_currency(conn)["decimals"]
         for entry in entries:
             if not isinstance(entry, dict) or "category_id" not in entry or "limit" not in entry:
                 raise ValueError("Each budget entry must include 'category_id' and 'limit'")
-            try:
-                cid = int(entry["category_id"])
-            except (TypeError, ValueError) as exc:
-                raise ValueError("Invalid category_id") from exc
+            cid = _parse_int_id(entry["category_id"], "category_id")
             limit_units = amount_to_units(entry["limit"], allow_negative=False, allow_zero=True, decimals=dec)
             if not conn.execute("SELECT id FROM categories WHERE id = ? AND kind = 'expense'", (cid,)).fetchone():
                 raise ValueError(f"Invalid expense category_id: {cid}")
@@ -1268,44 +1560,47 @@ def update_budgets(month: str, entries: List[Dict[str, Any]], db_path: Optional[
                 """,
                 (target_month, cid, limit_units),
             )
-        view_month = current_month_str() if target_month == "default" else target_month
-        return _compute_budgets_conn(conn, view_month)
+        return _compute_budgets_conn(conn, target_month)
 
 
 def reset_month_budgets(month: Optional[str], db_path: Optional[str] = None) -> Dict[str, Any]:
     """Delete month-specific budget overrides so the month falls back to default limits."""
-    target_month = validate_month(month)
+    target_month = validate_month(month, allow_default=True)
     if target_month == "default":
         raise ValueError("Cannot reset 'default' budget template")
-    with get_conn(db_path) as conn:
+    with get_conn(db_path, immediate=True) as conn:
         conn.execute("DELETE FROM budgets WHERE month = ?", (target_month,))
         return _compute_budgets_conn(conn, target_month)
 
 
+def _sync_budgets_from_recurring_conn(conn: sqlite3.Connection) -> Dict[str, Any]:
+    cats = conn.execute("SELECT id FROM categories WHERE kind = 'expense'").fetchall()
+    sums = conn.execute(
+        """
+        SELECT category_id, COALESCE(SUM(amount_units), 0) AS total_units
+        FROM recurring_items
+        WHERE is_active = 1 AND tx_type = 'expense' AND category_id IS NOT NULL
+        GROUP BY category_id
+        """
+    ).fetchall()
+    sum_map = {int(r["category_id"]): int(r["total_units"]) for r in sums}
+    for c in cats:
+        cid = int(c["id"])
+        conn.execute(
+            """
+            INSERT INTO budgets (month, category_id, limit_units)
+            VALUES ('default', ?, ?)
+            ON CONFLICT(month, category_id) DO UPDATE SET limit_units = excluded.limit_units
+            """,
+            (cid, sum_map.get(cid, 0)),
+        )
+    return _compute_budgets_conn(conn, current_month_str())
+
+
 def sync_budgets_from_recurring(db_path: Optional[str] = None) -> Dict[str, Any]:
     """Set default monthly budget limits to match the sum of active fixed recurring expenses."""
-    with get_conn(db_path) as conn:
-        cats = conn.execute("SELECT id FROM categories WHERE kind = 'expense'").fetchall()
-        sums = conn.execute(
-            """
-            SELECT category_id, COALESCE(SUM(amount_units), 0) AS total_units
-            FROM recurring_items
-            WHERE is_active = 1 AND tx_type = 'expense' AND category_id IS NOT NULL
-            GROUP BY category_id
-            """
-        ).fetchall()
-        sum_map = {int(r["category_id"]): int(r["total_units"]) for r in sums}
-        for c in cats:
-            cid = int(c["id"])
-            conn.execute(
-                """
-                INSERT INTO budgets (month, category_id, limit_units)
-                VALUES ('default', ?, ?)
-                ON CONFLICT(month, category_id) DO UPDATE SET limit_units = excluded.limit_units
-                """,
-                (cid, sum_map.get(cid, 0)),
-            )
-        return _compute_budgets_conn(conn, current_month_str())
+    with get_conn(db_path, immediate=True) as conn:
+        return _sync_budgets_from_recurring_conn(conn)
 
 
 def _format_goal_row(r: sqlite3.Row, ref_month: str, decimals: int = 2) -> Dict[str, Any]:
@@ -1320,8 +1615,14 @@ def _format_goal_row(r: sqlite3.Row, ref_month: str, decimals: int = 2) -> Dict[
         est_label = "Completed"
     elif monthly > 0:
         months_left = math.ceil(remaining / monthly)
-        est_month = shift_month(ref_month, months_left)
-        est_label = f"{month_label(est_month)} ({months_left} mo)"
+        year_s, mon_s = ref_month.split("-")
+        projected_year = (int(year_s) * 12 + (int(mon_s) - 1) + months_left) // 12
+        if months_left > 12000 or projected_year > 9999:
+            est_month = ""
+            est_label = f"> 1000 yr ({months_left:,} mo)"
+        else:
+            est_month = shift_month(ref_month, months_left)
+            est_label = f"{month_label(est_month)} ({months_left} mo)"
     else:
         months_left = None
         est_month = ""
@@ -1354,8 +1655,6 @@ def _format_goal_row(r: sqlite3.Row, ref_month: str, decimals: int = 2) -> Dict[
 
 def list_goals(ref_month: Optional[str] = None, db_path: Optional[str] = None) -> List[Dict[str, Any]]:
     m = validate_month(ref_month)
-    if m == "default":
-        m = current_month_str()
     with get_conn(db_path) as conn:
         dec = _conn_currency(conn)["decimals"]
         rows = conn.execute("SELECT * FROM goals ORDER BY id ASC").fetchall()
@@ -1365,7 +1664,7 @@ def list_goals(ref_month: Optional[str] = None, db_path: Optional[str] = None) -
 def create_goal(data: Dict[str, Any], db_path: Optional[str] = None) -> Dict[str, Any]:
     name = _clean_text(data.get("name"), 100, "Goal name", required=True)
     category = _clean_text(data.get("category") or "Savings", 60, "Category") or "Savings"
-    deadline = _clean_text(data.get("deadline"), 20, "Deadline")
+    deadline = _validate_goal_deadline(data.get("deadline"))
     notes = _clean_text(data.get("notes"), 500, "Notes")
     now = dt.datetime.now().isoformat(timespec="seconds")
     with get_conn(db_path) as conn:
@@ -1385,7 +1684,7 @@ def create_goal(data: Dict[str, Any], db_path: Optional[str] = None) -> Dict[str
 
 
 def update_goal(goal_id: int, data: Dict[str, Any], db_path: Optional[str] = None) -> Dict[str, Any]:
-    with get_conn(db_path) as conn:
+    with get_conn(db_path, immediate=True) as conn:
         dec = _conn_currency(conn)["decimals"]
         existing = conn.execute("SELECT * FROM goals WHERE id = ?", (goal_id,)).fetchone()
         if not existing:
@@ -1399,7 +1698,7 @@ def update_goal(goal_id: int, data: Dict[str, Any], db_path: Optional[str] = Non
             if "monthly_contribution" in data
             else existing["monthly_contribution_units"]
         )
-        deadline = _clean_text(data["deadline"] if "deadline" in data else existing["deadline"], 20, "Deadline")
+        deadline = _validate_goal_deadline(data["deadline"] if "deadline" in data else existing["deadline"])
         notes = _clean_text(data["notes"] if "notes" in data else existing["notes"], 500, "Notes")
         conn.execute(
             """
@@ -1414,15 +1713,19 @@ def update_goal(goal_id: int, data: Dict[str, Any], db_path: Optional[str] = Non
 
 
 def contribute_goal(goal_id: int, amount: Any, db_path: Optional[str] = None) -> Dict[str, Any]:
-    with get_conn(db_path) as conn:
+    with get_conn(db_path, immediate=True) as conn:
         dec = _conn_currency(conn)["decimals"]
         delta_units = amount_to_units(amount, allow_negative=True, allow_zero=False, decimals=dec)
-        cur = conn.execute(
-            "UPDATE goals SET current_units = MAX(0, current_units + ?) WHERE id = ?",
-            (delta_units, goal_id),
-        )
-        if cur.rowcount == 0:
+        existing = conn.execute("SELECT current_units FROM goals WHERE id = ?", (goal_id,)).fetchone()
+        if not existing:
             raise NotFoundError(f"Goal {goal_id} not found")
+        new_current = max(0, int(existing["current_units"]) + delta_units)
+        if new_current > MAX_AMOUNT_UNITS:
+            raise ValueError("Goal amount exceeds maximum supported value")
+        conn.execute(
+            "UPDATE goals SET current_units = ? WHERE id = ?",
+            (new_current, goal_id),
+        )
         row = conn.execute("SELECT * FROM goals WHERE id = ?", (goal_id,)).fetchone()
         return _format_goal_row(row, current_month_str(), decimals=dec)
 
@@ -1439,7 +1742,10 @@ def _format_debt_row(r: sqlite3.Row, decimals: int = 2) -> Dict[str, Any]:
     remaining = int(r["remaining_units"])
     monthly = int(r["monthly_payment_units"])
     paid = max(0, total - remaining)
-    pct = round((paid / total) * 100.0, 1) if total > 0 else 100.0
+    if total > 0:
+        pct = round((paid / total) * 100.0, 1)
+    else:
+        pct = 0.0 if remaining > 0 else 100.0
     return {
         "id": r["id"],
         "name": r["name"],
@@ -1452,7 +1758,6 @@ def _format_debt_row(r: sqlite3.Row, decimals: int = 2) -> Dict[str, Any]:
         "monthly_payment_units": monthly,
         "monthly_payment": units_to_float(monthly, decimals=decimals),
         "monthly_payment_formatted": format_amount(monthly, decimals=decimals),
-        "interest_rate": float(r["interest_rate"]),
         "status": r["status"],
         "paid_pct": pct,
         "notes": r["notes"],
@@ -1467,20 +1772,10 @@ def list_debts(db_path: Optional[str] = None) -> List[Dict[str, Any]]:
         return [_format_debt_row(r, decimals=dec) for r in rows]
 
 
-def _validate_interest_rate(val: Any) -> float:
-    try:
-        rate = float(val if val not in (None, "") else 0.0)
-    except (ValueError, TypeError) as exc:
-        raise ValueError("Invalid interest rate") from exc
-    if not math.isfinite(rate) or rate < 0:
-        raise ValueError("Interest rate must be a non-negative finite number")
-    return rate
-
-
 def create_debt(data: Dict[str, Any], db_path: Optional[str] = None) -> Dict[str, Any]:
     name = _clean_text(data.get("name"), 100, "Debt name", required=True)
-    interest_rate = _validate_interest_rate(data.get("interest_rate", 0.0))
-    status = (data.get("status") or "active").strip().lower()
+    raw_status = data.get("status")
+    status = _require_str(raw_status, "Debt status").lower() if raw_status not in (None, "") else "active"
     if status not in ("active", "deferred", "paid"):
         raise ValueError(f"Invalid debt status '{status}'; expected 'active', 'deferred', or 'paid'")
     notes = _clean_text(data.get("notes"), 500, "Notes")
@@ -1488,23 +1783,28 @@ def create_debt(data: Dict[str, Any], db_path: Optional[str] = None) -> Dict[str
     with get_conn(db_path) as conn:
         dec = _conn_currency(conn)["decimals"]
         total_units = amount_to_units(data.get("total"), allow_zero=True, decimals=dec)
-        remaining_units = amount_to_units(data.get("remaining", data.get("total")), allow_zero=True, decimals=dec)
+        raw_remaining = data.get("remaining")
+        if raw_remaining is None or raw_remaining == "":
+            raw_remaining = data.get("total")
+        remaining_units = amount_to_units(raw_remaining, allow_zero=True, decimals=dec)
         monthly_units = amount_to_units(data.get("monthly_payment", 0), allow_zero=True, decimals=dec)
         if remaining_units == 0:
             status = "paid"
+        elif status == "paid":
+            raise ValueError("Paid debt cannot have remaining balance > 0")
         cur = conn.execute(
             """
-            INSERT INTO debts (name, total_units, remaining_units, monthly_payment_units, interest_rate, status, notes, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO debts (name, total_units, remaining_units, monthly_payment_units, status, notes, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (name, total_units, remaining_units, monthly_units, interest_rate, status, notes, now),
+            (name, total_units, remaining_units, monthly_units, status, notes, now),
         )
         row = conn.execute("SELECT * FROM debts WHERE id = ?", (cur.lastrowid,)).fetchone()
         return _format_debt_row(row, decimals=dec)
 
 
 def update_debt(debt_id: int, data: Dict[str, Any], db_path: Optional[str] = None) -> Dict[str, Any]:
-    with get_conn(db_path) as conn:
+    with get_conn(db_path, immediate=True) as conn:
         dec = _conn_currency(conn)["decimals"]
         existing = conn.execute("SELECT * FROM debts WHERE id = ?", (debt_id,)).fetchone()
         if not existing:
@@ -1513,20 +1813,22 @@ def update_debt(debt_id: int, data: Dict[str, Any], db_path: Optional[str] = Non
         total_units = amount_to_units(data["total"], allow_zero=True, decimals=dec) if "total" in data else existing["total_units"]
         remaining_units = amount_to_units(data["remaining"], allow_zero=True, decimals=dec) if "remaining" in data else existing["remaining_units"]
         monthly_units = amount_to_units(data["monthly_payment"], allow_zero=True, decimals=dec) if "monthly_payment" in data else existing["monthly_payment_units"]
-        interest_rate = _validate_interest_rate(data["interest_rate"]) if "interest_rate" in data else float(existing["interest_rate"])
-        status = (data.get("status") if "status" in data else existing["status"]).strip().lower()
+        raw_status = data["status"] if "status" in data else existing["status"]
+        status = _require_str(raw_status, "Debt status").lower()
         if status not in ("active", "deferred", "paid"):
             raise ValueError(f"Invalid debt status '{status}'; expected 'active', 'deferred', or 'paid'")
         if remaining_units == 0:
             status = "paid"
+        elif status == "paid":
+            raise ValueError("Paid debt cannot have remaining balance > 0")
         notes = _clean_text(data["notes"] if "notes" in data else existing["notes"], 500, "Notes")
         conn.execute(
             """
             UPDATE debts
-            SET name = ?, total_units = ?, remaining_units = ?, monthly_payment_units = ?, interest_rate = ?, status = ?, notes = ?
+            SET name = ?, total_units = ?, remaining_units = ?, monthly_payment_units = ?, status = ?, notes = ?
             WHERE id = ?
             """,
-            (name, total_units, remaining_units, monthly_units, interest_rate, status, notes, debt_id),
+            (name, total_units, remaining_units, monthly_units, status, notes, debt_id),
         )
         row = conn.execute("SELECT * FROM debts WHERE id = ?", (debt_id,)).fetchone()
         return _format_debt_row(row, decimals=dec)
@@ -1534,7 +1836,7 @@ def update_debt(debt_id: int, data: Dict[str, Any], db_path: Optional[str] = Non
 
 def pay_debt(debt_id: int, amount: Any, db_path: Optional[str] = None) -> Dict[str, Any]:
     """Record a positive payment against a debt, auto-marking it 'paid' at 0 remaining."""
-    with get_conn(db_path) as conn:
+    with get_conn(db_path, immediate=True) as conn:
         dec = _conn_currency(conn)["decimals"]
         pay_units = amount_to_units(amount, allow_negative=False, allow_zero=False, decimals=dec)
         existing = conn.execute("SELECT * FROM debts WHERE id = ?", (debt_id,)).fetchone()
@@ -1587,11 +1889,8 @@ def list_recurring(db_path: Optional[str] = None) -> List[Dict[str, Any]]:
     with get_conn(db_path) as conn:
         dec = _conn_currency(conn)["decimals"]
         rows = conn.execute(
-            """
-            SELECT r.*, c.name AS category_name, c.icon AS category_icon, a.name AS account_name
-            FROM recurring_items r
-            LEFT JOIN categories c ON c.id = r.category_id
-            JOIN accounts a ON a.id = r.account_id
+            f"""
+            {_RECURRING_SELECT_SQL}
             ORDER BY r.tx_type DESC, r.day_of_month ASC, r.id ASC
             """
         ).fetchall()
@@ -1601,7 +1900,7 @@ def list_recurring(db_path: Optional[str] = None) -> List[Dict[str, Any]]:
 def _validate_recurring_category(conn: sqlite3.Connection, raw_cid: Any, tx_type: str) -> Optional[int]:
     if raw_cid is None or str(raw_cid).strip() == "":
         return None
-    cid = int(raw_cid)
+    cid = _parse_int_id(raw_cid, "category_id")
     cat = conn.execute("SELECT id, kind FROM categories WHERE id = ?", (cid,)).fetchone()
     if not cat:
         raise ValueError("Invalid category_id")
@@ -1612,15 +1911,17 @@ def _validate_recurring_category(conn: sqlite3.Connection, raw_cid: Any, tx_type
 
 def create_recurring(data: Dict[str, Any], db_path: Optional[str] = None) -> Dict[str, Any]:
     name = _clean_text(data.get("name"), 100, "Recurring item name", required=True)
-    tx_type = (data.get("tx_type") or "expense").strip().lower()
+    raw_tx_type = data.get("tx_type")
+    tx_type = _require_str(raw_tx_type, "tx_type").lower() if raw_tx_type not in (None, "") else "expense"
     if tx_type not in ("expense", "income"):
         raise ValueError("tx_type must be 'expense' or 'income'")
-    account_id = int(data.get("account_id") or 0)
-    day_of_month = max(1, min(31, int(data.get("day_of_month") or 1)))
-    raw_start = (data.get("start_date") or "").strip()
+    account_id = _parse_int_id(data.get("account_id"), "account_id")
+    day_of_month = _parse_day_of_month(data.get("day_of_month", 1), default=1)
+    raw_start_val = data.get("start_date")
+    raw_start = _require_str(raw_start_val, "start_date") if raw_start_val not in (None, "") else ""
     start_date = validate_date(raw_start) if raw_start else ""
     notes = _clean_text(data.get("notes"), 500, "Notes")
-    with get_conn(db_path) as conn:
+    with get_conn(db_path, immediate=True) as conn:
         dec = _conn_currency(conn)["decimals"]
         amount_units = amount_to_units(data.get("amount"), allow_zero=False, decimals=dec)
         if not conn.execute("SELECT id FROM accounts WHERE id = ?", (account_id,)).fetchone():
@@ -1633,36 +1934,32 @@ def create_recurring(data: Dict[str, Any], db_path: Optional[str] = None) -> Dic
             """,
             (name, tx_type, amount_units, category_id, account_id, day_of_month, start_date, notes),
         )
-        row = conn.execute(
-            """
-            SELECT r.*, c.name AS category_name, c.icon AS category_icon, a.name AS account_name
-            FROM recurring_items r
-            LEFT JOIN categories c ON c.id = r.category_id
-            JOIN accounts a ON a.id = r.account_id
-            WHERE r.id = ?
-            """,
-            (cur.lastrowid,),
-        ).fetchone()
+        row = conn.execute(f"{_RECURRING_SELECT_SQL} WHERE r.id = ?", (cur.lastrowid,)).fetchone()
         return _format_recurring_row(row, decimals=dec)
 
 
 def update_recurring(item_id: int, data: Dict[str, Any], db_path: Optional[str] = None) -> Dict[str, Any]:
-    with get_conn(db_path) as conn:
+    with get_conn(db_path, immediate=True) as conn:
         dec = _conn_currency(conn)["decimals"]
         existing = conn.execute("SELECT * FROM recurring_items WHERE id = ?", (item_id,)).fetchone()
         if not existing:
             raise NotFoundError(f"Recurring item {item_id} not found")
         name = _clean_text(data["name"] if "name" in data else existing["name"], 100, "Recurring item name", required=True)
-        tx_type = (data.get("tx_type") if "tx_type" in data else existing["tx_type"]).strip().lower()
+        raw_tx_type = data["tx_type"] if "tx_type" in data else existing["tx_type"]
+        tx_type = _require_str(raw_tx_type, "tx_type").lower()
         if tx_type not in ("expense", "income"):
             raise ValueError("tx_type must be 'expense' or 'income'")
         amount_units = amount_to_units(data["amount"], allow_zero=False, decimals=dec) if "amount" in data else existing["amount_units"]
         raw_cid = data["category_id"] if "category_id" in data else existing["category_id"]
         category_id = _validate_recurring_category(conn, raw_cid, tx_type)
-        account_id = int(data["account_id"]) if data.get("account_id") is not None else existing["account_id"]
-        day_of_month = max(1, min(31, int(data.get("day_of_month", existing["day_of_month"]))))
+        account_id = _parse_int_id(data["account_id"], "account_id") if "account_id" in data and data["account_id"] is not None else existing["account_id"]
+        if "day_of_month" in data:
+            day_of_month = _parse_day_of_month(data["day_of_month"], default=int(existing["day_of_month"]))
+        else:
+            day_of_month = int(existing["day_of_month"])
         if "start_date" in data:
-            raw_start = (data.get("start_date") or "").strip()
+            raw_start_val = data["start_date"]
+            raw_start = _require_str(raw_start_val, "start_date") if raw_start_val not in (None, "") else ""
             start_date = validate_date(raw_start) if raw_start else ""
         else:
             start_date = existing["start_date"] if "start_date" in existing.keys() else ""
@@ -1678,16 +1975,7 @@ def update_recurring(item_id: int, data: Dict[str, Any], db_path: Optional[str] 
             """,
             (name, tx_type, amount_units, category_id, account_id, day_of_month, start_date, is_active, notes, item_id),
         )
-        row = conn.execute(
-            """
-            SELECT r.*, c.name AS category_name, c.icon AS category_icon, a.name AS account_name
-            FROM recurring_items r
-            LEFT JOIN categories c ON c.id = r.category_id
-            JOIN accounts a ON a.id = r.account_id
-            WHERE r.id = ?
-            """,
-            (item_id,),
-        ).fetchone()
+        row = conn.execute(f"{_RECURRING_SELECT_SQL} WHERE r.id = ?", (item_id,)).fetchone()
         return _format_recurring_row(row, decimals=dec)
 
 
@@ -1701,15 +1989,12 @@ def delete_recurring(item_id: int, db_path: Optional[str] = None) -> None:
 def apply_due_recurring(month: Optional[str] = None, db_path: Optional[str] = None) -> Dict[str, Any]:
     """Idempotently post all active recurring items due for `month` (YYYY-MM)."""
     target_month = validate_month(month)
-    if target_month == "default":
-        target_month = current_month_str()
     now = dt.datetime.now().isoformat(timespec="seconds")
     applied: List[Dict[str, Any]] = []
     skipped = 0
 
     m_start, m_end = _month_bounds(target_month)
-    with get_conn(db_path) as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with get_conn(db_path, immediate=True) as conn:
         dec = _conn_currency(conn)["decimals"]
         items = conn.execute(
             "SELECT * FROM recurring_items WHERE is_active = 1 ORDER BY day_of_month ASC, id ASC"
@@ -1806,8 +2091,6 @@ def _month_totals(conn: sqlite3.Connection, month: str) -> Tuple[int, int, int, 
 
 def get_dashboard(month: Optional[str] = None, db_path: Optional[str] = None) -> Dict[str, Any]:
     target_month = validate_month(month)
-    if target_month == "default":
-        target_month = current_month_str()
 
     if target_month == current_month_str() and get_setting("auto_post_recurring", "0", db_path=db_path) == "1":
         apply_due_recurring(target_month, db_path=db_path)
@@ -1986,8 +2269,6 @@ def get_dashboard(month: Optional[str] = None, db_path: Optional[str] = None) ->
 
 def get_analysis(month: Optional[str] = None, db_path: Optional[str] = None) -> Dict[str, Any]:
     target_month = validate_month(month)
-    if target_month == "default":
-        target_month = current_month_str()
     prev_month = shift_month(target_month, -1)
 
     with get_conn(db_path) as conn:
@@ -2195,7 +2476,7 @@ def get_analysis(month: Optional[str] = None, db_path: Optional[str] = None) -> 
 
 def seed_demo_data(db_path: Optional[str] = None, force: bool = False) -> Dict[str, int]:
     """Populate realistic generic sample data so new users can explore charts and reports."""
-    with get_conn(db_path) as conn:
+    with get_conn(db_path, immediate=True) as conn:
         tx_count = conn.execute("SELECT COUNT(*) AS cnt FROM transactions").fetchone()["cnt"]
         if tx_count > 0 and not force:
             raise ValueError("Cannot load sample data when transactions already exist")
@@ -2209,20 +2490,35 @@ def seed_demo_data(db_path: Optional[str] = None, force: bool = False) -> Dict[s
         prev1_m = shift_month(cur_m, -1)
         prev2_m = shift_month(cur_m, -2)
 
-        conn.execute("UPDATE accounts SET initial_balance_units = ? WHERE name = 'Bank Account'", (u(3200),))
-        conn.execute("UPDATE accounts SET initial_balance_units = ? WHERE name = 'Cash'", (u(250),))
+        bank_id = _find_account_id(conn, "Bank Account", "bank", fallback_any=False)
+        if bank_id is None:
+            cur = conn.execute(
+                "INSERT INTO accounts (name, type, initial_balance_units, is_active, created_at) VALUES (?, 'bank', ?, 1, ?)",
+                ("Bank Account", u(3200), now),
+            )
+            bank_id = int(cur.lastrowid)
+        else:
+            conn.execute("UPDATE accounts SET initial_balance_units = ? WHERE id = ?", (u(3200), bank_id))
+
+        cash_id = _find_account_id(conn, "Cash", "cash", fallback_any=False)
+        if cash_id is None:
+            cur = conn.execute(
+                "INSERT INTO accounts (name, type, initial_balance_units, is_active, created_at) VALUES (?, 'cash', ?, 1, ?)",
+                ("Cash", u(250), now),
+            )
+            cash_id = int(cur.lastrowid)
+        else:
+            conn.execute("UPDATE accounts SET initial_balance_units = ? WHERE id = ?", (u(250), cash_id))
+
         sav_row = conn.execute("SELECT id FROM accounts WHERE name = 'High-Yield Savings'").fetchone()
         if not sav_row:
-            conn.execute(
+            cur = conn.execute(
                 "INSERT INTO accounts (name, type, initial_balance_units, is_active, created_at) VALUES (?, 'savings', ?, 1, ?)",
                 ("High-Yield Savings", u(4500), now),
             )
-            sav_id = conn.execute("SELECT id FROM accounts WHERE name = 'High-Yield Savings'").fetchone()["id"]
+            sav_id = int(cur.lastrowid)
         else:
             sav_id = sav_row["id"]
-
-        bank_id = conn.execute("SELECT id FROM accounts WHERE name = 'Bank Account'").fetchone()["id"]
-        cash_id = conn.execute("SELECT id FROM accounts WHERE name = 'Cash'").fetchone()["id"]
 
         conn.execute(
             "INSERT INTO settings (key, value) VALUES ('planned_monthly_income_units', ?) "
@@ -2324,10 +2620,10 @@ def seed_demo_data(db_path: Optional[str] = None, force: bool = False) -> Dict[s
         if existing_debts == 0:
             conn.execute(
                 """
-                INSERT INTO debts (name, total_units, remaining_units, monthly_payment_units, interest_rate, status, notes, created_at)
-                VALUES (?, ?, ?, ?, 3.9, 'active', ?, ?)
+                INSERT INTO debts (name, total_units, remaining_units, monthly_payment_units, status, notes, created_at)
+                VALUES (?, ?, ?, ?, 'active', ?, ?)
                 """,
-                ("Auto Loan", u(8_000), u(3_200), u(280), "Sample fixed-rate vehicle installment", now),
+                ("Auto Loan", u(8_000), u(3_200), u(280), "Sample vehicle installment", now),
             )
 
     return {"transactions": len(sample_txs), "goals": 2 if existing_goals == 0 else 0, "debts": 1 if existing_debts == 0 else 0}
@@ -2348,17 +2644,25 @@ def export_json(db_path: Optional[str] = None) -> Dict[str, Any]:
             "transactions": [dict(r) for r in conn.execute("SELECT * FROM transactions ORDER BY id").fetchall()],
             "budgets": [dict(r) for r in conn.execute("SELECT * FROM budgets ORDER BY id").fetchall()],
             "goals": [dict(r) for r in conn.execute("SELECT * FROM goals ORDER BY id").fetchall()],
-            "debts": [dict(r) for r in conn.execute("SELECT * FROM debts ORDER BY id").fetchall()],
+            "debts": [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, name, total_units, remaining_units, monthly_payment_units, status, notes, created_at "
+                    "FROM debts ORDER BY id"
+                ).fetchall()
+            ],
             "recurring_items": [dict(r) for r in conn.execute("SELECT * FROM recurring_items ORDER BY id").fetchall()],
             "category_rules": [dict(r) for r in conn.execute("SELECT * FROM category_rules ORDER BY id").fetchall()],
         }
 
 
 def _pick_units(row: Dict[str, Any], unit_key: str, legacy_key: str, default: Optional[int] = None) -> int:
-    if unit_key in row and row[unit_key] is not None:
-        return int(row[unit_key])
-    if legacy_key in row and row[legacy_key] is not None:
-        return int(row[legacy_key])
+    for key in (unit_key, legacy_key):
+        if key in row and row[key] is not None:
+            raw = row[key]
+            if isinstance(raw, bool) or isinstance(raw, float):
+                raise ValueError(f"Invalid numeric value for '{key}'")
+            return int(raw)
     if default is not None:
         return default
     raise KeyError(unit_key)
@@ -2366,34 +2670,64 @@ def _pick_units(row: Dict[str, Any], unit_key: str, legacy_key: str, default: Op
 
 def import_json(payload: Dict[str, Any], db_path: Optional[str] = None) -> Dict[str, int]:
     """Atomically validate and restore a previously exported JSON backup (v1 or v2)."""
+    if not isinstance(payload, dict):
+        raise ValueError("Invalid backup file: expected JSON object")
     required_keys = ["accounts", "categories", "transactions", "budgets", "goals", "debts", "recurring_items"]
     for key in required_keys:
         if key not in payload or not isinstance(payload[key], list):
             raise ValueError(f"Invalid backup file: missing list '{key}'")
 
-    total_rows = sum(len(payload[k]) for k in required_keys) + len(payload.get("category_rules") or [])
+    raw_rules = payload.get("category_rules") or []
+    if not isinstance(raw_rules, list):
+        raise ValueError("Invalid backup file: 'category_rules' must be a list")
+
+    for key in required_keys:
+        if any(not isinstance(r, dict) for r in payload[key]):
+            raise ValueError(f"Invalid backup file: entries in '{key}' must be JSON objects")
+    if any(not isinstance(r, dict) for r in raw_rules):
+        raise ValueError("Invalid backup file: entries in 'category_rules' must be JSON objects")
+
+    raw_settings = payload.get("settings")
+    if raw_settings is not None and not isinstance(raw_settings, dict):
+        raise ValueError("Invalid backup file: 'settings' must be an object")
+
+    total_rows = sum(len(payload[k]) for k in required_keys) + len(raw_rules)
     if total_rows > MAX_IMPORT_ROWS:
         raise ValueError(f"Backup exceeds maximum supported row count ({MAX_IMPORT_ROWS})")
 
-    with get_conn(db_path) as conn:
-        # Must run before any DML starts an implicit SQLite transaction
+    conn = _connect(db_path, immediate=True)
+    try:
+        # Must run outside any transaction before BEGIN IMMEDIATE
         conn.execute("PRAGMA foreign_keys = OFF;")
-
-        preserved = conn.execute(
-            "SELECT key, value FROM settings WHERE key IN ('password_hash', 'session_secret')"
-        ).fetchall()
-        preserved_map = {r["key"]: r["value"] for r in preserved}
-
-        for table in ("transactions", "budgets", "category_rules", "recurring_items", "goals", "debts", "categories", "accounts", "settings"):
-            conn.execute(f"DELETE FROM {table}")
-
+        conn.execute("BEGIN IMMEDIATE")
         try:
-            for k, v in (payload.get("settings") or {}).items():
+            preserved = conn.execute(
+                "SELECT key, value FROM settings WHERE key IN ('password_hash', 'session_secret')"
+            ).fetchall()
+            preserved_map = {r["key"]: r["value"] for r in preserved}
+
+            for table in ("transactions", "budgets", "category_rules", "recurring_items", "goals", "debts", "categories", "accounts", "settings"):
+                conn.execute(f"DELETE FROM {table}")
+
+            for k, v in (raw_settings or {}).items():
                 if k in ("password_hash", "session_secret"):
                     continue
                 if k == "planned_monthly_income_fils":
                     k = "planned_monthly_income_units"
-                if k == "currency":
+                if k == "planned_monthly_income_units":
+                    if isinstance(v, bool) or isinstance(v, float):
+                        raise ValueError("Invalid planned_monthly_income_units")
+                    inc_u = int(str(v).strip())
+                    if inc_u < 0 or inc_u > MAX_AMOUNT_UNITS:
+                        raise ValueError("planned_monthly_income_units out of range")
+                    v = str(inc_u)
+                elif k == "auto_post_recurring":
+                    if isinstance(v, bool) or str(v) not in ("0", "1"):
+                        raise ValueError("Invalid auto_post_recurring setting")
+                    v = str(v)
+                elif k == "currency":
+                    if v is None or not str(v).strip():
+                        raise ValueError("Invalid currency")
                     v = validate_currency(str(v))
                 conn.execute("INSERT INTO settings (key, value) VALUES (?, ?)", (str(k), str(v)))
             for k, v in preserved_map.items():
@@ -2406,126 +2740,215 @@ def import_json(payload: Dict[str, Any], db_path: Optional[str] = None) -> Dict[
                 if acc_type not in VALID_ACCOUNT_TYPES:
                     raise ValueError(f"Invalid account type '{acc_type}'")
                 init_u = _pick_units(r, "initial_balance_units", "initial_balance_fils")
+                if abs(init_u) > MAX_AMOUNT_UNITS:
+                    raise ValueError("Account initial balance out of range")
                 conn.execute(
                     "INSERT INTO accounts (id, name, type, initial_balance_units, is_active, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                    (int(r["id"]), _clean_text(r["name"], 100, "Account name", required=True), acc_type, init_u, int(r.get("is_active", 1)), str(r.get("created_at", ""))),
+                    (_parse_int_id(r["id"], "account id"), _clean_text(r["name"], 100, "Account name", required=True), acc_type, init_u, int(r.get("is_active", 1)), str(r.get("created_at", ""))),
                 )
+
+            cat_kind_map: Dict[int, str] = {}
             for r in payload["categories"]:
+                cid = _parse_int_id(r["id"], "category id")
                 kind = str(r["kind"]).strip().lower()
                 if kind not in ("expense", "income"):
                     raise ValueError(f"Invalid category kind '{kind}'")
                 color = _validate_hex_color(r.get("color", "#10b981"))
                 icon = _clean_text(r.get("icon", "•"), 12, "Icon") or "•"
+                cat_kind_map[cid] = kind
                 conn.execute(
                     "INSERT INTO categories (id, name, kind, color, icon, sort_order) VALUES (?, ?, ?, ?, ?, ?)",
-                    (int(r["id"]), _clean_text(r["name"], 100, "Category name", required=True), kind, color, icon, int(r.get("sort_order", 0))),
+                    (cid, _clean_text(r["name"], 100, "Category name", required=True), kind, color, icon, int(r.get("sort_order", 0))),
                 )
+
             for r in payload["recurring_items"]:
                 tt = str(r["tx_type"]).strip().lower()
                 if tt not in ("expense", "income"):
                     raise ValueError(f"Invalid recurring tx_type '{tt}'")
                 amt_u = _pick_units(r, "amount_units", "amount_fils")
-                if amt_u <= 0:
-                    raise ValueError("Recurring item amount must be positive")
+                if amt_u <= 0 or amt_u > MAX_AMOUNT_UNITS:
+                    raise ValueError("Recurring item amount out of range")
                 dom = int(r.get("day_of_month", 1))
                 if dom < 1 or dom > 31:
                     raise ValueError("day_of_month must be 1-31")
                 sd = str(r.get("start_date", "") or "").strip()
                 if sd:
                     validate_date(sd)
+                lam = str(r.get("last_applied_month", "") or "").strip()
+                if lam:
+                    validate_month(lam)
+                rec_cid = _parse_int_id(r["category_id"], "category_id") if r.get("category_id") is not None else None
+                if rec_cid is not None and rec_cid in cat_kind_map and cat_kind_map[rec_cid] != tt:
+                    raise ValueError(f"Recurring category kind does not match tx_type '{tt}'")
                 conn.execute(
                     """
                     INSERT INTO recurring_items (id, name, tx_type, amount_units, category_id, account_id, day_of_month, start_date, is_active, last_applied_month, notes)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        int(r["id"]), _clean_text(r["name"], 100, "Recurring item name", required=True), tt, amt_u,
-                        int(r["category_id"]) if r.get("category_id") is not None else None,
-                        int(r["account_id"]), dom, sd,
-                        int(r.get("is_active", 1)), str(r.get("last_applied_month", "") or ""), str(r.get("notes", "") or ""),
+                        _parse_int_id(r["id"], "recurring id"),
+                        _clean_text(r["name"], 100, "Recurring item name", required=True),
+                        tt,
+                        amt_u,
+                        rec_cid,
+                        _parse_int_id(r["account_id"], "account_id"),
+                        dom,
+                        sd,
+                        int(r.get("is_active", 1)),
+                        lam,
+                        str(r.get("notes", "") or ""),
                     ),
                 )
+
             for r in payload["transactions"]:
                 tt = str(r["tx_type"]).strip().lower()
                 if tt not in ("expense", "income", "transfer"):
                     raise ValueError(f"Invalid transaction tx_type '{tt}'")
                 amt_u = _pick_units(r, "amount_units", "amount_fils")
-                if amt_u <= 0:
-                    raise ValueError("Transaction amount must be positive")
-                td = validate_date(str(r["tx_date"]))
+                if amt_u <= 0 or amt_u > MAX_AMOUNT_UNITS:
+                    raise ValueError("Transaction amount out of range")
+                raw_td = r["tx_date"]
+                if not isinstance(raw_td, str) or not raw_td.strip():
+                    raise ValueError("Invalid transaction tx_date")
+                td = validate_date(raw_td.strip())
+                tx_cid = _parse_int_id(r["category_id"], "category_id") if r.get("category_id") is not None else None
+                tx_acc_id = _parse_int_id(r["account_id"], "account_id")
+                tx_to_acc_id = _parse_int_id(r["to_account_id"], "to_account_id") if r.get("to_account_id") is not None else None
+                if tt == "transfer":
+                    if tx_to_acc_id is None or tx_to_acc_id == tx_acc_id or tx_cid is not None:
+                        raise ValueError("Invalid transfer transaction fields")
+                else:
+                    if tx_to_acc_id is not None:
+                        raise ValueError(f"{tt} transaction cannot have to_account_id")
+                    if tx_cid is not None and tx_cid in cat_kind_map and cat_kind_map[tx_cid] != tt:
+                        raise ValueError(f"Transaction category kind does not match tx_type '{tt}'")
+                tx_rec_id = _parse_int_id(r["recurring_id"], "recurring_id") if r.get("recurring_id") is not None else None
                 conn.execute(
                     """
                     INSERT INTO transactions (id, tx_type, amount_units, tx_date, category_id, account_id, to_account_id, description, recurring_id, created_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        int(r["id"]), tt, amt_u, td,
-                        int(r["category_id"]) if r.get("category_id") is not None else None,
-                        int(r["account_id"]),
-                        int(r["to_account_id"]) if r.get("to_account_id") is not None else None,
+                        _parse_int_id(r["id"], "transaction id"),
+                        tt,
+                        amt_u,
+                        td,
+                        tx_cid,
+                        tx_acc_id,
+                        tx_to_acc_id,
                         str(r.get("description", "") or ""),
-                        int(r["recurring_id"]) if r.get("recurring_id") is not None else None,
+                        tx_rec_id,
                         str(r.get("created_at", "") or ""),
                     ),
                 )
+
             for r in payload["budgets"]:
                 lim_u = _pick_units(r, "limit_units", "limit_fils")
-                if lim_u < 0:
-                    raise ValueError("Budget limit cannot be negative")
-                m = validate_month(str(r["month"]))
+                if lim_u < 0 or lim_u > MAX_AMOUNT_UNITS:
+                    raise ValueError("Budget limit out of range")
+                raw_m = r["month"]
+                if not isinstance(raw_m, str) or not raw_m.strip():
+                    raise ValueError("Invalid budget month")
+                m = validate_month(raw_m.strip(), allow_default=True)
+                b_cid = _parse_int_id(r["category_id"], "category_id")
+                if b_cid in cat_kind_map and cat_kind_map[b_cid] != "expense":
+                    raise ValueError("Budget category must be an expense category")
                 conn.execute(
                     "INSERT INTO budgets (id, month, category_id, limit_units) VALUES (?, ?, ?, ?)",
-                    (int(r["id"]), m, int(r["category_id"]), lim_u),
+                    (_parse_int_id(r["id"], "budget id"), m, b_cid, lim_u),
                 )
+
             for r in payload["goals"]:
                 t_u = _pick_units(r, "target_units", "target_fils")
-                if t_u <= 0:
-                    raise ValueError("Goal target must be positive")
+                if t_u <= 0 or t_u > MAX_AMOUNT_UNITS:
+                    raise ValueError("Goal target out of range")
                 c_u = _pick_units(r, "current_units", "current_fils", default=0)
                 m_u = _pick_units(r, "monthly_contribution_units", "monthly_contribution_fils", default=0)
+                if c_u < 0 or c_u > MAX_AMOUNT_UNITS or m_u < 0 or m_u > MAX_AMOUNT_UNITS:
+                    raise ValueError("Goal amounts cannot be negative or out of range")
+                deadline = _validate_goal_deadline(r.get("deadline"))
                 conn.execute(
                     """
                     INSERT INTO goals (id, name, category, target_units, current_units, monthly_contribution_units, deadline, notes, created_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        int(r["id"]), _clean_text(r["name"], 100, "Goal name", required=True),
-                        str(r.get("category", "Savings") or "Savings"), t_u, max(0, c_u), max(0, m_u),
-                        str(r.get("deadline", "") or ""), str(r.get("notes", "") or ""), str(r.get("created_at", "") or ""),
+                        _parse_int_id(r["id"], "goal id"),
+                        _clean_text(r["name"], 100, "Goal name", required=True),
+                        str(r.get("category", "Savings") or "Savings"),
+                        t_u,
+                        c_u,
+                        m_u,
+                        deadline,
+                        str(r.get("notes", "") or ""),
+                        str(r.get("created_at", "") or ""),
                     ),
                 )
+
             for r in payload["debts"]:
                 tot_u = _pick_units(r, "total_units", "total_fils")
                 rem_u = _pick_units(r, "remaining_units", "remaining_fils")
                 mon_u = _pick_units(r, "monthly_payment_units", "monthly_payment_fils", default=0)
+                if tot_u < 0 or rem_u < 0 or mon_u < 0:
+                    raise ValueError("Debt amounts cannot be negative")
+                if tot_u > MAX_AMOUNT_UNITS or rem_u > MAX_AMOUNT_UNITS or mon_u > MAX_AMOUNT_UNITS:
+                    raise ValueError("Debt amounts out of range")
                 st = str(r.get("status", "active")).strip().lower()
                 if st not in ("active", "deferred", "paid"):
                     raise ValueError(f"Invalid debt status '{st}'")
-                rate = _validate_interest_rate(r.get("interest_rate", 0.0))
+                if st == "paid" and rem_u > 0:
+                    raise ValueError("Paid debt cannot have remaining balance > 0")
                 conn.execute(
                     """
-                    INSERT INTO debts (id, name, total_units, remaining_units, monthly_payment_units, interest_rate, status, notes, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO debts (id, name, total_units, remaining_units, monthly_payment_units, status, notes, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        int(r["id"]), _clean_text(r["name"], 100, "Debt name", required=True),
-                        max(0, tot_u), max(0, rem_u), max(0, mon_u), rate, st,
-                        str(r.get("notes", "") or ""), str(r.get("created_at", "") or ""),
+                        _parse_int_id(r["id"], "debt id"),
+                        _clean_text(r["name"], 100, "Debt name", required=True),
+                        tot_u,
+                        rem_u,
+                        mon_u,
+                        st,
+                        str(r.get("notes", "") or ""),
+                        str(r.get("created_at", "") or ""),
                     ),
                 )
-            for r in payload.get("category_rules", []):
+
+            for r in raw_rules:
                 conn.execute(
                     "INSERT INTO category_rules (id, keyword, category_id) VALUES (?, ?, ?)",
-                    (int(r["id"]), _clean_text(r["keyword"], 80, "Keyword", required=True).lower(), int(r["category_id"])),
+                    (
+                        _parse_int_id(r["id"], "rule id"),
+                        _clean_text(r["keyword"], 80, "Keyword", required=True).lower(),
+                        _parse_int_id(r["category_id"], "category_id"),
+                    ),
                 )
-        except (KeyError, TypeError, ValueError, sqlite3.IntegrityError) as exc:
-            raise ValueError(f"Invalid backup entry: {exc}") from exc
 
-        fk_violations = conn.execute("PRAGMA foreign_key_check;").fetchall()
-        if fk_violations:
-            raise ValueError("Backup failed foreign key integrity check")
-        conn.commit()
-        conn.execute("PRAGMA foreign_keys = ON;")
+            fk_violations = conn.execute("PRAGMA foreign_key_check;").fetchall()
+            if fk_violations:
+                raise ValueError("Backup failed foreign key integrity check")
+            conn.execute("COMMIT")
+        except (KeyError, TypeError, ValueError, sqlite3.IntegrityError) as exc:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            if isinstance(exc, ValueError):
+                raise ValueError(f"Invalid backup entry: {exc}" if "foreign key" not in str(exc).lower() else str(exc)) from exc
+            raise ValueError(f"Invalid backup entry: {exc}") from exc
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+    finally:
+        try:
+            conn.execute("PRAGMA foreign_keys = ON;")
+        except sqlite3.Error:
+            pass
+        conn.close()
 
     return {
         "accounts": len(payload["accounts"]),
@@ -2535,20 +2958,46 @@ def import_json(payload: Dict[str, Any], db_path: Optional[str] = None) -> Dict[
     }
 
 
+_CSV_FORMULA_CHARS = ("=", "+", "-", "@", "\t", "\r", "\n")
+
+
 def _csv_safe(val: Any) -> str:
     s = str(val if val is not None else "")
-    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+    if not s:
+        return s
+    stripped = s.lstrip(" \t\r\n")
+    has_formula_line = any(
+        line.lstrip(" \t").startswith(("=", "+", "-", "@"))
+        for line in s.splitlines()
+    )
+    if s[0] in _CSV_FORMULA_CHARS or (stripped and stripped[0] in ("=", "+", "-", "@")) or has_formula_line:
         return "'" + s
     return s
 
 
 def export_csv(month: Optional[str] = None, db_path: Optional[str] = None) -> str:
     """Export transactions as CSV with formula-injection protection and exact currency decimals."""
+    clauses: List[str] = []
+    params: List[Any] = []
+    if month:
+        m = validate_month(month)
+        m_start, m_end = _month_bounds(m)
+        clauses.append("t.tx_date >= ? AND t.tx_date < ?")
+        params.extend([m_start, m_end])
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     with get_conn(db_path) as conn:
         curr = _conn_currency(conn)
         code = curr["code"]
         dec = curr["decimals"]
-    txs = list_transactions(month=month, limit=100_000, db_path=db_path)
+        rows = conn.execute(
+            f"""
+            {_TX_SELECT_SQL}
+            {where_sql}
+            ORDER BY t.tx_date DESC, t.id DESC
+            """,
+            params,
+        ).fetchall()
+        txs = [_format_tx_row(r, decimals=dec) for r in rows]
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(["ID", "Date", "Type", f"Amount ({code})", "Category", "Account", "To Account", "Description"])
@@ -2566,11 +3015,14 @@ def export_csv(month: Optional[str] = None, db_path: Optional[str] = None) -> st
     return buf.getvalue()
 
 
+def _md_safe(val: Any) -> str:
+    s = str(val if val is not None else "")
+    return s.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("|", "\\|")
+
+
 def export_monthly_report_md(month: Optional[str] = None, db_path: Optional[str] = None) -> str:
     """Generate a clean Markdown monthly financial analyst report."""
     m = validate_month(month)
-    if m == "default":
-        m = current_month_str()
     dash = get_dashboard(m, db_path=db_path)
     analysis = get_analysis(m, db_path=db_path)
     ov = dash["overview"]
@@ -2593,21 +3045,21 @@ def export_monthly_report_md(month: Optional[str] = None, db_path: Optional[str]
     ]
     for b in dash["budgets"]["items"]:
         lines.append(
-            f"| {b['category_name']} | {b['limit_formatted']} | {b['spent_formatted']} | {b['remaining_formatted']} | {b['utilization_pct']}% | {b['status'].upper()} |"
+            f"| {_md_safe(b['category_name'])} | {b['limit_formatted']} | {b['spent_formatted']} | {b['remaining_formatted']} | {b['utilization_pct']}% | {b['status'].upper()} |"
         )
 
     lines.extend(["", "## 3. Savings Goals Progress"])
     if dash["goals"]:
         for g in dash["goals"]:
             lines.append(
-                f"- **{g['name']}**: {g['current_formatted']} / {g['target_formatted']} {code} ({g['progress_pct']}%) — Monthly: {g['monthly_contribution_formatted']} {code} — ETA: {g['estimated_completion_label']}"
+                f"- **{_md_safe(g['name'])}**: {g['current_formatted']} / {g['target_formatted']} {code} ({g['progress_pct']}%) — Monthly: {g['monthly_contribution_formatted']} {code} — ETA: {g['estimated_completion_label']}"
             )
     else:
         lines.append("- No savings goals recorded yet.")
 
     lines.extend(["", "## 4. Analyst Insights & Recommendations"])
     for rec in analysis["recommendations"]:
-        lines.append(f"- **[{rec['severity'].upper()}] {rec['title']}**: {rec['detail']}")
+        lines.append(f"- **[{rec['severity'].upper()}] {_md_safe(rec['title'])}**: {_md_safe(rec['detail'])}")
 
     lines.append("")
     return "\n".join(lines)

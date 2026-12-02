@@ -817,6 +817,11 @@ textarea:focus {
   white-space: nowrap;
 }
 
+.legend-row .num {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .legend-dot {
   width: 9px;
   height: 9px;
@@ -1144,7 +1149,35 @@ tbody tr:hover {
 }
 
 .login-card {
-  max-width: 400px;
+  max-width: 420px;
+}
+
+.login-card .form-grid-3 {
+  grid-template-columns: repeat(auto-fit, minmax(100px, 1fr));
+  gap: 8px;
+}
+
+.login-card .form-grid-3 .field > span {
+  font-size: 11px;
+}
+
+.reg-bills-header,
+.reg-bill-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr) 90px 28px;
+  gap: 6px;
+  align-items: center;
+}
+
+.reg-bills-header {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-muted);
+  padding: 0 2px;
+}
+
+.reg-bill-row input {
+  width: 100%;
 }
 
 .login-body {
@@ -1249,6 +1282,14 @@ tbody tr:hover {
   cursor: pointer;
   min-height: 28px;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.taskbar-item .task-lbl {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
 }
 
 .taskbar-item.active {
@@ -1339,7 +1380,7 @@ tbody tr:hover {
   position: fixed;
   bottom: calc(46px + env(safe-area-inset-bottom));
   right: 14px;
-  z-index: 80;
+  z-index: 120;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -1526,6 +1567,7 @@ tbody tr:hover {
   .start-menu,
   .toast-container,
   .modal-backdrop,
+  .login-overlay,
   .btn {
     display: none !important;
   }

@@ -20,6 +20,12 @@
   };
 
   let txRequestSeq = 0;
+  let overviewRequestSeq = 0;
+  let budgetsRequestSeq = 0;
+  let goalsRequestSeq = 0;
+  let analysisRequestSeq = 0;
+  let settingsRequestSeq = 0;
+  let usersRequestSeq = 0;
   let confirmResolver = null;
   let lastFocusedEl = null;
   let authMode = "signin"; // "signin" | "signup" | "setup"
@@ -63,7 +69,9 @@
   }
 
   function fmtUnits(units) {
-    const num = Number(units || 0) / 1000;
+    const raw = Number(units || 0) / 1000;
+    const threshold = Math.pow(10, -state.currency.decimals) / 2;
+    const num = Math.abs(raw) < threshold ? 0 : raw;
     return num.toLocaleString("en-US", {
       minimumFractionDigits: state.currency.decimals,
       maximumFractionDigits: state.currency.decimals,
@@ -120,6 +128,11 @@
       .replace(/'/g, "&#39;");
   }
 
+  function safeColor(color) {
+    const c = String(color || "").trim();
+    return /^#[0-9a-fA-F]{3,8}$/.test(c) ? c : "#008080";
+  }
+
   function toast(msg, isError = false) {
     const box = document.getElementById("toast-container");
     const el = document.createElement("div");
@@ -172,7 +185,44 @@
     return data;
   }
 
+  async function downloadExport(path, fallbackFilename) {
+    const res = await fetch(path, { credentials: "same-origin" });
+    if (res.status === 401) {
+      const data = await res.json().catch(() => null);
+      clearPrivateState();
+      showLoginOverlay(true);
+      throw new Error((data && data.error) || "Authentication required");
+    }
+    if (!res.ok) {
+      const ctype = res.headers.get("Content-Type") || "";
+      const data = ctype.includes("application/json")
+        ? await res.json().catch(() => null)
+        : await res.text().catch(() => "");
+      throw new Error((data && data.error) || (typeof data === "string" && data) || `Export failed (${res.status})`);
+    }
+    const blob = await res.blob();
+    let filename = fallbackFilename;
+    const disp = res.headers.get("Content-Disposition") || "";
+    const match = disp.match(/filename="?([^";]+)"?/i);
+    if (match && match[1]) filename = match[1];
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   function clearPrivateState() {
+    txRequestSeq++;
+    overviewRequestSeq++;
+    budgetsRequestSeq++;
+    goalsRequestSeq++;
+    analysisRequestSeq++;
+    settingsRequestSeq++;
+    usersRequestSeq++;
     state.dashboard = null;
     state.categories = [];
     state.accounts = [];
@@ -184,6 +234,13 @@
     state.rules = [];
     state.analysis = null;
     state.settings = null;
+    state.auth = {
+      authenticated: false,
+      needs_setup: false,
+      allow_registration: state.auth ? state.auth.allow_registration !== false : true,
+    };
+    updateAuthChrome(state.auth);
+
     const ids = [
       "overview-alerts",
       "overview-kpis",
@@ -214,6 +271,31 @@
     });
     const feat = document.getElementById("featured-goal-card");
     if (feat) feat.classList.add("hidden");
+
+    const filterScope = document.getElementById("filter-month-scope");
+    if (filterScope) filterScope.value = "current";
+    ["filter-type", "filter-search", "rule-keyword", "setting-display-name", "setting-planned-income", "setting-current-password", "setting-new-password", "setting-confirm-password"].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.value = "";
+    });
+    const filterCat = document.getElementById("filter-category");
+    if (filterCat) {
+      filterCat.innerHTML = '<option value="">All Categories</option>';
+      filterCat.value = "";
+    }
+    const filterAcc = document.getElementById("filter-account");
+    if (filterAcc) {
+      filterAcc.innerHTML = '<option value="">All Accounts</option>';
+      filterAcc.value = "";
+    }
+    const ruleCat = document.getElementById("rule-category");
+    if (ruleCat) ruleCat.innerHTML = "";
+    const settingCur = document.getElementById("setting-currency");
+    if (settingCur) settingCur.innerHTML = "";
+    const autoPost = document.getElementById("setting-auto-post");
+    if (autoPost) autoPost.checked = false;
+    const monthScopeRadio = document.querySelector('input[name="budget-scope"][value="month"]');
+    if (monthScopeRadio) monthScopeRadio.checked = true;
   }
 
   /* Taskbar Clock & Start Menu */
@@ -325,6 +407,51 @@
     });
   }
 
+  function syncBackgroundInert() {
+    const backdrop = document.getElementById("modal-backdrop");
+    const loginOverlay = document.getElementById("login-overlay");
+    const modalOpen = Boolean(backdrop && !backdrop.classList.contains("hidden"));
+    const loginOpen = Boolean(loginOverlay && !loginOverlay.classList.contains("hidden"));
+    const shouldInert = modalOpen || loginOpen;
+    const stage = document.querySelector(".desktop-stage");
+    const taskbar = document.querySelector(".win-taskbar");
+    [stage, taskbar].forEach((el) => {
+      if (!el) return;
+      el.inert = shouldInert;
+      if (shouldInert) el.setAttribute("inert", "");
+      else el.removeAttribute("inert");
+    });
+  }
+
+  function getFocusableElements(container) {
+    if (!container) return [];
+    return Array.from(
+      container.querySelectorAll(
+        'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      )
+    ).filter((el) => !el.closest(".hidden") && el.getClientRects().length > 0);
+  }
+
+  function handleDialogFocusTrap(container, e) {
+    if (e.key !== "Tab") return;
+    const focusables = getFocusableElements(container);
+    if (!focusables.length) {
+      e.preventDefault();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey) {
+      if (document.activeElement === first || !container.contains(document.activeElement)) {
+        e.preventDefault();
+        last.focus();
+      }
+    } else if (document.activeElement === last || !container.contains(document.activeElement)) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+
   function showLoginOverlay(show, forcedMode = null) {
     const el = document.getElementById("login-overlay");
     if (show) {
@@ -339,6 +466,7 @@
       }
       el.classList.remove("hidden");
       el.setAttribute("aria-hidden", "false");
+      syncBackgroundInert();
       setTimeout(() => {
         const uInp = document.getElementById("login-username");
         const pInp = document.getElementById("login-password");
@@ -348,10 +476,11 @@
     } else {
       el.classList.add("hidden");
       el.setAttribute("aria-hidden", "true");
+      syncBackgroundInert();
     }
   }
 
-  function updateAuthChrome(status) {
+  function updateAuthChrome(status = state.auth) {
     const logoutBtn = document.getElementById("logout-btn");
     const startLockBtn = document.getElementById("start-lock-btn");
     const trayLock = document.getElementById("tray-lock-indicator");
@@ -449,9 +578,19 @@
 
   /* Overview */
   async function loadOverview() {
+    const seq = ++overviewRequestSeq;
     const dash = await api(`/api/dashboard?month=${encodeURIComponent(state.month)}`);
+    if (seq !== overviewRequestSeq) return;
     state.dashboard = dash;
-    state.accounts = dash.accounts;
+    if (!state.accounts.length) {
+      state.accounts = dash.accounts;
+    } else {
+      const byId = new Map(dash.accounts.map((a) => [a.id, a]));
+      state.accounts = state.accounts.map((a) => byId.get(a.id) || a);
+      dash.accounts.forEach((a) => {
+        if (!state.accounts.some((x) => x.id === a.id)) state.accounts.push(a);
+      });
+    }
     applyCurrency({
       code: dash.currency,
       symbol: dash.currency_symbol,
@@ -661,7 +800,7 @@
 
     accSel.innerHTML =
       '<option value="">All Accounts</option>' +
-      state.accounts.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("");
+      state.accounts.map((a) => `<option value="${a.id}">${esc(a.name)}${a.is_active ? "" : " (Archived)"}</option>`).join("");
     accSel.value = prevAcc;
 
     if (ruleCat) {
@@ -788,13 +927,22 @@
 
   /* Budget Tab */
   async function loadBudgetsTab() {
-    const b = await api(`/api/budgets?month=${encodeURIComponent(state.month)}`);
+    const seq = ++budgetsRequestSeq;
+    const scopeEl = document.querySelector('input[name="budget-scope"]:checked');
+    const scope = scopeEl ? scopeEl.value : "month";
+    const targetMonth = scope === "default" ? "default" : state.month;
+    const b = await api(`/api/budgets?month=${encodeURIComponent(targetMonth)}`);
+    if (seq !== budgetsRequestSeq) return;
     state.budgets = b;
     applyCurrency({
       code: b.currency,
       symbol: b.currency_symbol,
       decimals: b.currency_decimals,
     });
+    renderBudgets(b);
+  }
+
+  function renderBudgets(b) {
     const code = esc(state.currency.code);
     const step = currencyStep();
 
@@ -831,9 +979,14 @@
       </div>
     `;
 
+    const editableCount = b.items.filter((item) => item.category_id !== null).length;
+    const saveBtn = document.getElementById("save-budgets-btn");
+    if (saveBtn) saveBtn.disabled = editableCount === 0;
+
     document.getElementById("budget-categories-list").innerHTML = b.items
       .map((item) => {
         const isUnbudgeted = item.status === "none" || item.status === "unbudgeted";
+        const isUncategorized = item.category_id === null;
         const fillCls = item.status === "exceeded" ? "exceeded" : item.status === "warning" ? "warning" : "";
         const badgeCls =
           item.status === "exceeded"
@@ -856,6 +1009,10 @@
           ? `Spent: ${item.spent_formatted} ${code} · No limit set`
           : `Spent: ${item.spent_formatted} ${code} · Left: ${item.remaining_formatted} ${code}`;
         const fillWidth = isUnbudgeted ? 0 : Math.min(100, item.utilization_pct);
+        const limitCell = isUncategorized
+          ? `<div class="muted sm" style="text-align:center">—</div>`
+          : `<input type="number" step="${step}" min="0" class="budget-limit-input"
+                    data-cat-id="${item.category_id}" aria-label="${esc(item.category_name)} monthly budget limit" value="${fmtFixed(item.limit)}" style="width:100%" />`;
         return `
           <div class="budget-edit-row">
             <div>
@@ -863,8 +1020,7 @@
               <div class="muted sm">${subText}</div>
             </div>
             <div>
-              <input type="number" step="${step}" min="0" class="budget-limit-input"
-                     data-cat-id="${item.category_id}" value="${fmtFixed(item.limit)}" style="width:100%" />
+              ${limitCell}
             </div>
             <div>
               <div class="progress-track">
@@ -882,10 +1038,12 @@
 
   /* Goals & Debts Tab */
   async function loadGoalsTab() {
+    const seq = ++goalsRequestSeq;
     const [gRes, dRes] = await Promise.all([
       api(`/api/goals?month=${encodeURIComponent(state.month)}`),
       api("/api/debts"),
     ]);
+    if (seq !== goalsRequestSeq) return;
     state.goals = gRes.goals;
     state.debts = dRes.debts;
     const code = esc(state.currency.code);
@@ -947,7 +1105,7 @@
                 <div class="progress-fill" style="width:${Math.min(100, d.paid_pct)}%"></div>
               </div>
               <div class="muted sm">
-                <div>Monthly Payment: <strong>${d.monthly_payment_formatted} ${code}</strong> · Interest: <strong>${d.interest_rate}%</strong></div>
+                <div>Monthly Payment: <strong>${d.monthly_payment_formatted} ${code}</strong></div>
                 ${d.notes ? `<div style="margin-top:4px">${esc(d.notes)}</div>` : ""}
               </div>
               ${payBtn}
@@ -960,7 +1118,9 @@
 
   /* Analysis Tab */
   async function loadAnalysisTab() {
+    const seq = ++analysisRequestSeq;
     const a = await api(`/api/analysis?month=${encodeURIComponent(state.month)}`);
+    if (seq !== analysisRequestSeq) return;
     state.analysis = a;
     applyCurrency({
       code: a.currency,
@@ -1062,6 +1222,7 @@
 
   /* Settings Tab */
   async function loadSettingsTab() {
+    const seq = ++settingsRequestSeq;
     const [recRes, rulesRes, accRes, catRes, setRes, authRes] = await Promise.all([
       api("/api/recurring"),
       api("/api/rules"),
@@ -1070,6 +1231,7 @@
       api("/api/settings"),
       api("/api/auth/status"),
     ]);
+    if (seq !== settingsRequestSeq) return;
     state.recurring = recRes.recurring;
     state.rules = rulesRes.rules;
     state.accounts = accRes.accounts;
@@ -1179,7 +1341,7 @@
       .map(
         (c) => `
         <span class="rule-tag">
-          <span class="legend-dot" style="background:${esc(c.color)}"></span>
+          <span class="legend-dot" style="background:${safeColor(c.color)}"></span>
           ${esc(c.icon)} ${esc(c.name)}
           <span class="badge ${c.kind === "income" ? "badge-ok" : "badge-info"}">${esc(c.kind)}</span>
           <button type="button" data-edit-cat="${c.id}" title="Edit category">✎</button>
@@ -1229,6 +1391,7 @@
   }
 
   async function renderUsersManagement() {
+    const seq = ++usersRequestSeq;
     const box = document.getElementById("settings-users-list");
     if (!box) return;
     if (!state.auth || !state.auth.is_admin) {
@@ -1237,6 +1400,7 @@
     }
     try {
       const data = await api("/api/users");
+      if (seq !== usersRequestSeq) return;
       const usersList = data.users || [];
       box.innerHTML = usersList
         .map((u) => {
@@ -1289,6 +1453,7 @@
     document.getElementById("modal-body").innerHTML = html;
     backdrop.classList.remove("hidden");
     backdrop.setAttribute("aria-hidden", "false");
+    syncBackgroundInert();
     const firstFocusable = backdrop.querySelector("#modal-body input, #modal-body select, #modal-body textarea, #modal-body button, #modal-close-btn");
     if (firstFocusable) setTimeout(() => firstFocusable.focus(), 20);
   }
@@ -1297,6 +1462,7 @@
     const backdrop = document.getElementById("modal-backdrop");
     backdrop.classList.add("hidden");
     backdrop.setAttribute("aria-hidden", "true");
+    syncBackgroundInert();
     if (confirmResolver) {
       const resolve = confirmResolver;
       confirmResolver = null;
@@ -1340,6 +1506,32 @@
         closeModal();
       });
     });
+  }
+
+  function buildAccountSelectOptions(selectedId, fallbackName, includeBalance = false) {
+    const code = esc(state.currency.code);
+    const activeAccounts = state.accounts.filter((a) => a.is_active);
+    const list = activeAccounts.slice();
+    const hasSelected = selectedId !== null && selectedId !== undefined && selectedId !== "";
+    const numericId = hasSelected ? Number(selectedId) : null;
+    if (hasSelected) {
+      if (!list.some((a) => a.id === numericId)) {
+        const archived = state.accounts.find((a) => a.id === numericId) || {
+          id: numericId,
+          name: fallbackName || `Account #${numericId}`,
+          balance_formatted: "",
+          is_active: false,
+        };
+        list.push(archived);
+      }
+    }
+    return list
+      .map((a) => {
+        const archivedTag = a.is_active ? "" : " (Archived)";
+        const balTag = includeBalance && a.balance_formatted ? ` (${a.balance_formatted} ${code})` : "";
+        return `<option value="${a.id}" ${a.id === numericId ? "selected" : ""}>${esc(a.name)}${archivedTag}${balTag}</option>`;
+      })
+      .join("");
   }
 
   function openTransactionModal(existing = null, defaultType = "expense") {
@@ -1387,14 +1579,14 @@
         <label class="field">
           <span id="tx-acc-label">Account / Payment Method</span>
           <select id="tx-account">
-            ${activeAccounts.map((a) => `<option value="${a.id}" ${a.id === defaultAccountId ? "selected" : ""}>${esc(a.name)} (${a.balance_formatted} ${code})</option>`).join("")}
+            ${buildAccountSelectOptions(defaultAccountId, existing ? existing.account_name : "", true)}
           </select>
         </label>
 
         <label class="field ${txType === "transfer" ? "" : "hidden"}" id="tx-to-acc-field">
           <span>To Account</span>
           <select id="tx-to-account">
-            ${activeAccounts.map((a) => `<option value="${a.id}" ${a.id === defaultToAccountId ? "selected" : ""}>${esc(a.name)}</option>`).join("")}
+            ${buildAccountSelectOptions(defaultToAccountId, existing ? existing.to_account_name : "", false)}
           </select>
         </label>
 
@@ -1423,9 +1615,14 @@
         toAccField.classList.add("hidden");
         accLabel.textContent = "Account / Payment Method";
         const filtered = state.categories.filter((c) => c.kind === t);
-        catSelect.innerHTML = filtered
-          .map((c) => `<option value="${c.id}" ${existing && existing.category_id === c.id ? "selected" : ""}>${esc(c.icon)} ${esc(c.name)}</option>`)
-          .join("");
+        const uncatOption = existing && existing.category_id === null
+          ? `<option value="" selected>Uncategorized</option>`
+          : "";
+        catSelect.innerHTML =
+          uncatOption +
+          filtered
+            .map((c) => `<option value="${c.id}" ${existing && existing.category_id === c.id ? "selected" : ""}>${esc(c.icon)} ${esc(c.name)}</option>`)
+            .join("");
       }
     }
 
@@ -1460,6 +1657,10 @@
       debounceTimer = setTimeout(async () => {
         try {
           const res = await api(`/api/categorize?q=${encodeURIComponent(q)}&tx_type=${encodeURIComponent(t)}`);
+          const backdrop = document.getElementById("modal-backdrop");
+          if (typeInput.value !== t || userManuallyPickedCat || !backdrop || backdrop.classList.contains("hidden")) {
+            return;
+          }
           if (res.match) {
             catSelect.value = String(res.match.category_id);
             hintEl.textContent = `Auto-selected: ${res.match.category_name} (matched "${res.match.matched_keyword}")`;
@@ -1496,6 +1697,10 @@
             toast("Transaction saved");
           }
           closeModal();
+          if (!["overview", "transactions", "settings"].includes(state.activeTab)) {
+            const accRes = await api("/api/accounts");
+            state.accounts = accRes.accounts;
+          }
           await refreshActiveTab();
         } catch (err) {
           errBox.textContent = err.message;
@@ -1614,9 +1819,8 @@
           <label class="field"><span>Total (${code})</span><input type="number" step="${step}" min="0" id="d-total" value="${existing ? fmtFixed(existing.total) : ""}" required /></label>
           <label class="field"><span>Remaining (${code})</span><input type="number" step="${step}" min="0" id="d-rem" value="${existing ? fmtFixed(existing.remaining) : ""}" required /></label>
         </div>
-        <div class="form-grid-3">
+        <div class="form-grid-2">
           <label class="field"><span>Monthly (${code})</span><input type="number" step="${step}" min="0" id="d-monthly" value="${existing ? fmtFixed(existing.monthly_payment) : currencyPlaceholder()}" /></label>
-          <label class="field"><span>Interest (%)</span><input type="number" step="0.1" min="0" id="d-rate" value="${existing ? existing.interest_rate : 0}" /></label>
           <label class="field">
             <span>Status</span>
             <select id="d-status">
@@ -1644,7 +1848,6 @@
             total: document.getElementById("d-total").value,
             remaining: document.getElementById("d-rem").value,
             monthly_payment: document.getElementById("d-monthly").value,
-            interest_rate: Number(document.getElementById("d-rate").value || 0),
             status: document.getElementById("d-status").value,
             notes: document.getElementById("d-notes").value.trim(),
           };
@@ -1736,6 +1939,10 @@
           });
           toast(`${account.name} balance updated`);
           closeModal();
+          if (!["overview", "transactions", "settings"].includes(state.activeTab)) {
+            const accRes = await api("/api/accounts");
+            state.accounts = accRes.accounts;
+          }
           await refreshActiveTab();
         } catch (err) {
           errBox.textContent = err.message;
@@ -1886,6 +2093,7 @@
 
   function openRecurringModal(existing = null) {
     const activeAccounts = state.accounts.filter((a) => a.is_active);
+    const defaultRecAccId = existing ? existing.account_id : (activeAccounts[0] && activeAccounts[0].id) || "";
     const txType = existing ? existing.tx_type : "expense";
     const startDefault = existing ? existing.start_date || "" : todayDateStr();
     const defaultDay = existing ? existing.day_of_month : Number(todayDateStr().split("-")[2]);
@@ -1915,7 +2123,7 @@
           </label>
           <label class="field">
             <span>Account / Card</span>
-            <select id="r-acc">${activeAccounts.map((a) => `<option value="${a.id}" ${existing && existing.account_id === a.id ? "selected" : ""}>${esc(a.name)}</option>`).join("")}</select>
+            <select id="r-acc">${buildAccountSelectOptions(defaultRecAccId, existing ? existing.account_name : "", false)}</select>
           </label>
         </div>
         <div class="form-grid-2">
@@ -1941,9 +2149,15 @@
     function refreshRecCategories() {
       const kind = typeSel.value;
       const filtered = state.categories.filter((c) => c.kind === kind);
-      catSel.innerHTML = filtered
-        .map((c) => `<option value="${c.id}" ${existing && existing.category_id === c.id ? "selected" : ""}>${esc(c.icon)} ${esc(c.name)}</option>`)
-        .join("");
+      const uncatOption =
+        existing && existing.category_id === null
+          ? `<option value="" selected>Uncategorized</option>`
+          : "";
+      catSel.innerHTML =
+        uncatOption +
+        filtered
+          .map((c) => `<option value="${c.id}" ${existing && existing.category_id === c.id ? "selected" : ""}>${esc(c.icon)} ${esc(c.name)}</option>`)
+          .join("");
     }
 
     refreshRecCategories();
@@ -2017,15 +2231,22 @@
     });
 
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") {
+      const backdrop = document.getElementById("modal-backdrop");
+      const loginOverlay = document.getElementById("login-overlay");
+      if (e.key === "Tab") {
+        if (backdrop && !backdrop.classList.contains("hidden")) {
+          handleDialogFocusTrap(document.getElementById("modal-dialog"), e);
+        } else if (loginOverlay && !loginOverlay.classList.contains("hidden")) {
+          handleDialogFocusTrap(loginOverlay, e);
+        }
+      } else if (e.key === "Escape") {
         setStartMenuOpen(false);
-        const backdrop = document.getElementById("modal-backdrop");
-        if (!backdrop.classList.contains("hidden")) {
+        if (backdrop && !backdrop.classList.contains("hidden")) {
           closeModal();
         }
       } else if (e.altKey && (e.key === "n" || e.key === "N")) {
-        const loginHidden = document.getElementById("login-overlay").classList.contains("hidden");
-        const modalHidden = document.getElementById("modal-backdrop").classList.contains("hidden");
+        const loginHidden = loginOverlay.classList.contains("hidden");
+        const modalHidden = backdrop.classList.contains("hidden");
         if (loginHidden && modalHidden) {
           e.preventDefault();
           openTransactionModal(null, "expense");
@@ -2050,7 +2271,7 @@
     });
     document.getElementById("start-backup-btn").addEventListener("click", () => {
       setStartMenuOpen(false);
-      window.location.href = "/api/export/json";
+      runSafe(() => downloadExport("/api/export/json", "myfinance-backup.json"));
     });
     document.getElementById("start-print-btn").addEventListener("click", () => {
       setStartMenuOpen(false);
@@ -2074,6 +2295,34 @@
     const addBillBtn = document.getElementById("reg-add-bill-btn");
     const regCurrencySel = document.getElementById("reg-currency");
 
+    const billsHeaderEl = document.getElementById("reg-bills-header");
+
+    function updateRegBillsHeader() {
+      if (!billsHeaderEl || !billsListEl) return;
+      const hasRows = billsListEl.querySelectorAll(".reg-bill-row").length > 0;
+      billsHeaderEl.classList.toggle("hidden", !hasRows);
+    }
+
+    function addBillRow() {
+      if (!billsListEl) return;
+      const curCode = regCurrencySel ? regCurrencySel.value : state.currency.code;
+      const info = findCurrencyInfo(curCode);
+      const row = document.createElement("div");
+      row.className = "reg-bill-row";
+      row.innerHTML = `
+        <input type="text" class="bill-name" placeholder="Bill (e.g. Rent)" aria-label="Bill name" />
+        <input type="number" step="${currencyStep(info.decimals)}" min="0" class="bill-amount" placeholder="${esc(info.code)}" aria-label="Monthly bill amount" />
+        <input type="number" min="1" max="31" class="bill-day" value="1" placeholder="Day" aria-label="Billing day of month (1 to 31)" title="Billing day of month (1–31; months with fewer days clamp to last day)" />
+        <button type="button" class="btn btn-danger btn-sm reg-remove-bill" title="Remove bill" aria-label="Remove bill">✕</button>
+      `;
+      row.querySelector(".reg-remove-bill").addEventListener("click", () => {
+        row.remove();
+        updateRegBillsHeader();
+      });
+      billsListEl.appendChild(row);
+      updateRegBillsHeader();
+    }
+
     if (modeSigninBtn && modeSignupBtn) {
       modeSigninBtn.addEventListener("click", () => setAuthMode("signin"));
       modeSignupBtn.addEventListener("click", () => setAuthMode("signup"));
@@ -2084,20 +2333,7 @@
     }
 
     if (addBillBtn && billsListEl) {
-      addBillBtn.addEventListener("click", () => {
-        const curCode = regCurrencySel ? regCurrencySel.value : state.currency.code;
-        const info = findCurrencyInfo(curCode);
-        const row = document.createElement("div");
-        row.className = "row-gap reg-bill-row";
-        row.innerHTML = `
-          <input type="text" class="bill-name" placeholder="Bill (e.g. Rent)" style="flex:2" />
-          <input type="number" step="${currencyStep(info.decimals)}" min="0" class="bill-amount" placeholder="${esc(info.code)}" style="flex:1" />
-          <input type="number" min="1" max="31" class="bill-day" value="1" title="Day of month" style="width:54px" />
-          <button type="button" class="btn btn-danger btn-sm reg-remove-bill" title="Remove">✕</button>
-        `;
-        row.querySelector(".reg-remove-bill").addEventListener("click", () => row.remove());
-        billsListEl.appendChild(row);
-      });
+      addBillBtn.addEventListener("click", addBillRow);
     }
 
     loginForm.addEventListener("submit", async (e) => {
@@ -2109,8 +2345,8 @@
           const username = document.getElementById("login-username").value.trim();
           const password = loginPwInput.value;
           if (authMode === "setup" || authMode === "signup") {
-            if (password.trim().length < 8) {
-              throw new Error("Password must be at least 8 characters");
+            if (password.length < 8 || password.trim().length === 0) {
+              throw new Error("Password must be at least 8 characters and cannot be only spaces");
             }
             if (password !== loginPwConfirmInput.value) {
               throw new Error("Passwords do not match");
@@ -2139,6 +2375,7 @@
             });
             setAuthMode("signin");
             if (billsListEl) billsListEl.innerHTML = "";
+            updateRegBillsHeader();
             ["register-display-name", "reg-bank", "reg-cash", "reg-income"].forEach((id) => {
               const el = document.getElementById(id);
               if (el) el.value = "";
@@ -2191,12 +2428,16 @@
           e.preventDefault();
           await withSubmitting(f, () =>
             runSafe(async () => {
+              const pw = document.getElementById("u-password").value;
+              if (pw.length < 8 || pw.trim().length === 0) {
+                throw new Error("Password must be at least 8 characters and cannot be only spaces");
+              }
               await api("/api/users", {
                 method: "POST",
                 body: JSON.stringify({
                   username: document.getElementById("u-username").value.trim(),
                   display_name: document.getElementById("u-display").value.trim(),
-                  password: document.getElementById("u-password").value,
+                  password: pw,
                 }),
               });
               closeModal();
@@ -2236,6 +2477,10 @@
           if (!ok) return;
           await api(`/api/transactions/${delTx.dataset.delTx}`, { method: "DELETE" });
           toast("Transaction deleted");
+          if (!["overview", "transactions", "settings"].includes(state.activeTab)) {
+            const accRes = await api("/api/accounts");
+            state.accounts = accRes.accounts;
+          }
           await refreshActiveTab();
         });
         return;
@@ -2322,16 +2567,18 @@
       }
       const toggleRec = e.target.closest("[data-toggle-rec]");
       if (toggleRec) {
-        runSafe(async () => {
-          const item = state.recurring.find((x) => x.id === Number(toggleRec.dataset.toggleRec));
-          if (item) {
-            await api(`/api/recurring/${item.id}`, {
-              method: "PUT",
-              body: JSON.stringify({ is_active: !item.is_active }),
-            });
-            await loadSettingsTab();
-          }
-        });
+        runSafe(() =>
+          withSubmitting(toggleRec, async () => {
+            const item = state.recurring.find((x) => x.id === Number(toggleRec.dataset.toggleRec));
+            if (item) {
+              await api(`/api/recurring/${item.id}`, {
+                method: "PUT",
+                body: JSON.stringify({ is_active: !item.is_active }),
+              });
+              await loadSettingsTab();
+            }
+          })
+        );
         return;
       }
       const delRec = e.target.closest("[data-del-rec]");
@@ -2413,15 +2660,27 @@
       )
     );
 
+    document.querySelectorAll('input[name="budget-scope"]').forEach((radio) => {
+      radio.addEventListener("change", () => runSafe(loadBudgetsTab));
+    });
+
     const saveBudgetsBtn = document.getElementById("save-budgets-btn");
-    saveBudgetsBtn.addEventListener("click", () =>
+    saveBudgetsBtn.addEventListener("click", () => {
+      const inputs = Array.from(document.querySelectorAll(".budget-limit-input"));
+      if (!inputs.length) {
+        toast("No expense categories available to budget", true);
+        return;
+      }
+      for (const inp of inputs) {
+        if (!inp.reportValidity()) return;
+      }
       runSafe(() =>
         withSubmitting(saveBudgetsBtn, async () => {
           const scope = document.querySelector('input[name="budget-scope"]:checked').value;
           const targetMonth = scope === "default" ? "default" : state.month;
-          const entries = Array.from(document.querySelectorAll(".budget-limit-input")).map((inp) => ({
+          const entries = inputs.map((inp) => ({
             category_id: Number(inp.dataset.catId),
-            limit: inp.value,
+            limit: inp.value.trim() === "" ? "0" : inp.value,
           }));
           await api("/api/budgets", {
             method: "PUT",
@@ -2430,8 +2689,8 @@
           toast(scope === "default" ? "Saved default monthly budget template" : `Saved budget limits for ${formatMonthLabel(state.month)}`);
           await loadBudgetsTab();
         })
-      )
-    );
+      );
+    });
 
     document.getElementById("open-add-goal-btn").addEventListener("click", () => openGoalModal(null));
     document.getElementById("open-add-debt-btn").addEventListener("click", () => openDebtModal(null));
@@ -2551,6 +2810,9 @@
           const curPw = document.getElementById("setting-current-password").value;
           const newPw = document.getElementById("setting-new-password").value;
           const confPw = document.getElementById("setting-confirm-password").value;
+          if (newPw.length < 8 || newPw.trim().length === 0) {
+            throw new Error("New password must be at least 8 characters and cannot be only spaces");
+          }
           if (newPw !== confPw) {
             throw new Error("New passwords do not match");
           }
@@ -2588,16 +2850,17 @@
     document.getElementById("export-csv-btn").addEventListener("click", () => {
       const scope = document.getElementById("filter-month-scope").value;
       const q = scope === "current" ? `?month=${encodeURIComponent(state.month)}` : "";
-      window.location.href = `/api/export/csv${q}`;
+      const fname = scope === "current" ? `transactions-${state.month}.csv` : "transactions.csv";
+      runSafe(() => downloadExport(`/api/export/csv${q}`, fname));
     });
     document.getElementById("export-all-csv-btn").addEventListener("click", () => {
-      window.location.href = "/api/export/csv";
+      runSafe(() => downloadExport("/api/export/csv", "transactions.csv"));
     });
     document.getElementById("export-json-btn").addEventListener("click", () => {
-      window.location.href = "/api/export/json";
+      runSafe(() => downloadExport("/api/export/json", "myfinance-backup.json"));
     });
     document.getElementById("download-report-btn").addEventListener("click", () => {
-      window.location.href = `/api/export/report?month=${encodeURIComponent(state.month)}`;
+      runSafe(() => downloadExport(`/api/export/report?month=${encodeURIComponent(state.month)}`, `report-${state.month}.md`));
     });
     document.getElementById("print-report-btn").addEventListener("click", () => window.print());
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import http.cookies
 import secrets
 import time
 from typing import Optional
@@ -31,7 +30,7 @@ DUMMY_PASSWORD_HASH = hash_password(secrets.token_urlsafe(24))
 
 def verify_password(password: str, stored_hash: str) -> bool:
     """Verify a plaintext password against a stored PBKDF2-HMAC-SHA256 hash."""
-    if not password or not stored_hash:
+    if not isinstance(password, str) or not password or not stored_hash:
         return False
     try:
         algo, iter_str, salt_b64, dk_b64 = stored_hash.split("$", 3)
@@ -107,28 +106,19 @@ def verify_session_token_details(token: Optional[str], secret: str) -> Optional[
         return None
 
 
-def verify_session_token_user(token: Optional[str], secret: str) -> Optional[str]:
-    """Validate an HMAC-SHA256 signed session token and return the username, or None."""
-    details = verify_session_token_details(token, secret)
-    return details[0] if details else None
-
-
-def verify_session_token(token: Optional[str], secret: str) -> bool:
-    """Validate an HMAC-SHA256 signed session token and check expiration."""
-    return verify_session_token_user(token, secret) is not None
-
-
 def extract_session_cookie(cookie_header: Optional[str]) -> Optional[str]:
-    """Extract the session token from a Cookie request header."""
-    if not cookie_header:
+    """Extract the session token from a Cookie request header resiliently."""
+    if not cookie_header or not isinstance(cookie_header, str):
         return None
-    cookie = http.cookies.SimpleCookie()
-    try:
-        cookie.load(cookie_header)
-    except http.cookies.CookieError:
-        return None
-    morsel = cookie.get(SESSION_COOKIE_NAME)
-    return morsel.value if morsel else None
+    prefix = f"{SESSION_COOKIE_NAME}="
+    for chunk in cookie_header.split(";"):
+        part = chunk.strip()
+        if part.startswith(prefix):
+            val = part[len(prefix):].strip()
+            if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
+                val = val[1:-1]
+            return val or None
+    return None
 
 
 def build_session_cookie(token: str, max_age: int = DEFAULT_SESSION_TTL, secure: bool = False) -> str:
