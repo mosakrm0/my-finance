@@ -117,7 +117,8 @@ def extract_session_cookie(cookie_header: Optional[str]) -> Optional[str]:
             val = part[len(prefix):].strip()
             if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
                 val = val[1:-1]
-            return val or None
+            if val:
+                return val
     return None
 
 

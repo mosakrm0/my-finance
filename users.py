@@ -23,6 +23,9 @@ DEFAULT_MAX_USERS = 100
 
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_USERS_DBS: Dict[str, Tuple[str, str]] = {}
+_USER_LOCKS_GUARD = threading.Lock()
+_USER_DB_LOCKS: Dict[str, threading.RLock] = {}
+_INTERNAL_USER_FIELDS = frozenset({"db_filename", "token_version", "password_hash"})
 
 
 class SetupCompletedError(Exception):
@@ -43,8 +46,8 @@ CREATE TABLE IF NOT EXISTS users (
     username TEXT NOT NULL UNIQUE,
     display_name TEXT NOT NULL,
     password_hash TEXT NOT NULL DEFAULT '',
-    is_admin INTEGER NOT NULL DEFAULT 0,
-    db_filename TEXT NOT NULL,
+    is_admin INTEGER NOT NULL DEFAULT 0 CHECK (is_admin IN (0, 1)),
+    db_filename TEXT NOT NULL UNIQUE,
     token_version INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
@@ -91,7 +94,11 @@ def _get_conn(base_db_path: Optional[str] = None, immediate: bool = False) -> It
 
 def normalize_username(username: Any) -> str:
     """Normalize and validate a username (3-32 chars, lowercase a-z0-9_-)."""
-    cleaned = str(username or "").strip().lower()
+    if not isinstance(username, str):
+        raise ValueError(
+            "Username must be 3-32 characters, start with a letter or digit, and use only a-z, 0-9, _ or -"
+        )
+    cleaned = username.strip().lower()
     if not USERNAME_RE.match(cleaned):
         raise ValueError(
             "Username must be 3-32 characters, start with a letter or digit, and use only a-z, 0-9, _ or -"
@@ -123,7 +130,9 @@ def get_max_users() -> int:
 
 
 def _clean_display_name(display_name: Any, fallback: str) -> str:
-    dname = str(display_name or "").strip()
+    if not isinstance(display_name, str):
+        raise ValueError("Display name must be a string")
+    dname = display_name.strip()
     if len(dname) > MAX_DISPLAY_NAME_LENGTH:
         raise ValueError(f"Display name must be at most {MAX_DISPLAY_NAME_LENGTH} characters")
     return dname or fallback
@@ -147,11 +156,14 @@ def init_users(base_db_path: Optional[str] = None) -> None:
     users_db_path = str(Path(get_users_db_path(base_db_path)).resolve())
     now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
-    initial_pw = os.environ.get("APP_PASSWORD", "").strip()
-    if initial_pw and len(initial_pw) < MIN_PASSWORD_LENGTH:
-        raise ValueError(f"APP_PASSWORD must be at least {MIN_PASSWORD_LENGTH} characters")
-    if initial_pw and len(initial_pw) > MAX_PASSWORD_LENGTH:
-        raise ValueError(f"APP_PASSWORD must be at most {MAX_PASSWORD_LENGTH} characters")
+    initial_pw = os.environ.get("APP_PASSWORD", "")
+    if initial_pw:
+        if not initial_pw.strip():
+            raise ValueError("APP_PASSWORD cannot be only whitespace")
+        if len(initial_pw) < MIN_PASSWORD_LENGTH:
+            raise ValueError(f"APP_PASSWORD must be at least {MIN_PASSWORD_LENGTH} characters")
+        if len(initial_pw) > MAX_PASSWORD_LENGTH:
+            raise ValueError(f"APP_PASSWORD must be at most {MAX_PASSWORD_LENGTH} characters")
     admin_uname = get_default_admin_username() if initial_pw else ""
     cache_key = (initial_pw, admin_uname)
 
@@ -249,6 +261,22 @@ def _format_user(row: sqlite3.Row) -> Dict[str, Any]:
     }
 
 
+def public_user(user: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a user dict safe for API responses by stripping internal fields."""
+    return {k: v for k, v in user.items() if k not in _INTERNAL_USER_FIELDS}
+
+
+def user_db_lock(username: str) -> threading.RLock:
+    """Return a per-username reentrant lock guarding DB lifecycle operations."""
+    uname = str(username or "").strip().lower()
+    with _USER_LOCKS_GUARD:
+        lock = _USER_DB_LOCKS.get(uname)
+        if lock is None:
+            lock = threading.RLock()
+            _USER_DB_LOCKS[uname] = lock
+        return lock
+
+
 def get_user(username: str, base_db_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Fetch a user record (including password_hash for internal auth checks)."""
     cleaned = str(username or "").strip().lower()
@@ -316,6 +344,7 @@ def create_user(
         raise ValueError("Invalid database path")
 
     now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    db_existed_before = target_db.exists()
 
     with _get_conn(base_db_path, immediate=True) as conn:
         if require_empty or max_users > 0:
@@ -336,7 +365,17 @@ def create_user(
         )
         row = conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
 
-    db.init_db(db_path=str(target_db), currency=currency)
+    try:
+        db.init_db(db_path=str(target_db), currency=currency)
+    except Exception:
+        with _get_conn(base_db_path, immediate=True) as conn:
+            conn.execute("DELETE FROM users WHERE username = ?", (uname,))
+        if not db_existed_before:
+            for suffix in ("", "-wal", "-shm"):
+                p = Path(str(target_db) + suffix)
+                if p.exists():
+                    p.unlink()
+        raise
     return _format_user(row)
 
 
@@ -396,22 +435,23 @@ def delete_user(
         raise ValueError("Cannot delete your own active account")
 
     base = Path(base_db_path or db.get_db_path())
-    with _get_conn(base_db_path, immediate=True) as conn:
-        row = conn.execute("SELECT * FROM users WHERE username = ?", (uname,)).fetchone()
-        if not row:
-            raise db.NotFoundError(f"User '{uname}' not found")
-        if row["is_admin"]:
-            admin_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM users WHERE is_admin = 1").fetchone()["cnt"]
-            if admin_cnt <= 1:
-                raise ValueError("Cannot delete the last admin user")
-        db_filename = row["db_filename"]
-        conn.execute("DELETE FROM users WHERE username = ?", (uname,))
+    with user_db_lock(uname):
+        with _get_conn(base_db_path, immediate=True) as conn:
+            row = conn.execute("SELECT * FROM users WHERE username = ?", (uname,)).fetchone()
+            if not row:
+                raise db.NotFoundError(f"User '{uname}' not found")
+            if row["is_admin"]:
+                admin_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM users WHERE is_admin = 1").fetchone()["cnt"]
+                if admin_cnt <= 1:
+                    raise ValueError("Cannot delete the last admin user")
+            db_filename = row["db_filename"]
+            conn.execute("DELETE FROM users WHERE username = ?", (uname,))
 
-    if db_filename.startswith("users/"):
-        target = (base.parent / db_filename).resolve()
-        users_dir = (base.parent / "users").resolve()
-        if target.is_relative_to(users_dir):
-            for suffix in ("", "-wal", "-shm"):
-                p = Path(str(target) + suffix)
-                if p.exists():
-                    p.unlink()
+        if db_filename.startswith("users/"):
+            target = (base.parent / db_filename).resolve()
+            users_dir = (base.parent / "users").resolve()
+            if target.is_relative_to(users_dir):
+                for suffix in ("", "-wal", "-shm"):
+                    p = Path(str(target) + suffix)
+                    if p.exists():
+                        p.unlink()

@@ -8,7 +8,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-RUN useradd --create-home --shell /bin/bash appuser \
+RUN groupadd -g 1000 appuser \
+    && useradd -u 1000 -g 1000 --create-home --shell /bin/bash appuser \
     && mkdir -p /data \
     && chown -R appuser:appuser /data /app
 

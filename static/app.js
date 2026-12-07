@@ -29,6 +29,8 @@
   let confirmResolver = null;
   let lastFocusedEl = null;
   let authMode = "signin"; // "signin" | "signup" | "setup"
+  let budgetsDirty = false;
+  let budgetScopePromptActive = false;
 
   function currentMonthStr() {
     const d = new Date();
@@ -137,9 +139,22 @@
     const box = document.getElementById("toast-container");
     const el = document.createElement("div");
     el.className = `toast${isError ? " error" : ""}`;
-    el.textContent = msg;
+    el.setAttribute("role", isError ? "alert" : "status");
+    const textEl = document.createElement("span");
+    textEl.textContent = msg;
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "toast-close";
+    closeBtn.setAttribute("aria-label", "Dismiss notification");
+    closeBtn.innerHTML = '<span aria-hidden="true">✕</span>';
+    const timer = setTimeout(() => el.remove(), 3400);
+    closeBtn.addEventListener("click", () => {
+      clearTimeout(timer);
+      el.remove();
+    });
+    el.appendChild(textEl);
+    el.appendChild(closeBtn);
     box.appendChild(el);
-    setTimeout(() => el.remove(), 3400);
   }
 
   async function runSafe(fn) {
@@ -162,13 +177,14 @@
   }
 
   async function api(path, opts = {}) {
+    const { headers: customHeaders, ...restOpts } = opts;
     const res = await fetch(path, {
       credentials: "same-origin",
+      ...restOpts,
       headers: {
-        ...(opts.body ? { "Content-Type": "application/json" } : {}),
-        ...(opts.headers || {}),
+        ...(restOpts.body ? { "Content-Type": "application/json" } : {}),
+        ...(customHeaders || {}),
       },
-      ...opts,
     });
     const ctype = res.headers.get("Content-Type") || "";
     const data = ctype.includes("application/json") ? await res.json() : await res.text();
@@ -215,6 +231,21 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
+  function syncActiveTabDom(tab) {
+    document.querySelectorAll(".nav-item, .taskbar-item").forEach((btn) => {
+      const isActive = btn.dataset.tab === tab;
+      btn.classList.toggle("active", isActive);
+      if (isActive) {
+        btn.setAttribute("aria-current", "page");
+      } else {
+        btn.removeAttribute("aria-current");
+      }
+    });
+    document.querySelectorAll(".tab-panel").forEach((panel) => {
+      panel.classList.toggle("active", panel.id === `tab-${tab}`);
+    });
+  }
+
   function clearPrivateState() {
     txRequestSeq++;
     overviewRequestSeq++;
@@ -223,6 +254,9 @@
     analysisRequestSeq++;
     settingsRequestSeq++;
     usersRequestSeq++;
+    budgetsDirty = false;
+    state.month = currentMonthStr();
+    state.activeTab = "overview";
     state.dashboard = null;
     state.categories = [];
     state.accounts = [];
@@ -239,6 +273,9 @@
       needs_setup: false,
       allow_registration: state.auth ? state.auth.allow_registration !== false : true,
     };
+    applyCurrency({ code: "USD", symbol: "$", decimals: 2, name: "US Dollar" });
+    syncActiveTabDom("overview");
+    updateMonthUi();
     updateAuthChrome(state.auth);
 
     const ids = [
@@ -306,13 +343,31 @@
     el.textContent = now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   }
 
-  function setStartMenuOpen(open) {
+  function getStartMenuItems() {
+    const menu = document.getElementById("start-menu");
+    if (!menu) return [];
+    return Array.from(menu.querySelectorAll('[role="menuitem"]:not([disabled])')).filter(
+      (el) => !el.classList.contains("hidden") && !el.closest(".hidden")
+    );
+  }
+
+  function setStartMenuOpen(open, restoreFocus = false) {
     const menu = document.getElementById("start-menu");
     const btn = document.getElementById("start-btn");
     if (!menu || !btn) return;
+    const wasOpen = !menu.classList.contains("hidden");
     menu.classList.toggle("hidden", !open);
+    menu.setAttribute("aria-hidden", String(!open));
     btn.classList.toggle("open", open);
     btn.setAttribute("aria-expanded", String(open));
+    if (open) {
+      const items = getStartMenuItems();
+      if (items.length) {
+        setTimeout(() => items[0].focus(), 0);
+      }
+    } else if (wasOpen && restoreFocus) {
+      btn.focus();
+    }
   }
 
   function updateMonthUi() {
@@ -340,15 +395,21 @@
     const pwInp = document.getElementById("login-password");
 
     const isRegister = mode === "signup" || mode === "setup";
+    const overlay = document.getElementById("login-overlay");
     onboardingFields.classList.toggle("hidden", !isRegister);
+    onboardingFields.querySelectorAll("input, select, textarea, button").forEach((el) => {
+      el.disabled = !isRegister;
+    });
     confirmWrap.classList.toggle("hidden", !isRegister);
     confirmInp.required = isRegister;
+    confirmInp.disabled = !isRegister;
     if (!isRegister) confirmInp.value = "";
 
     setupBanner.classList.toggle("hidden", mode !== "setup");
     modeTabs.classList.toggle("hidden", mode === "setup" || !state.auth.allow_registration);
 
     if (mode === "setup") {
+      if (overlay) overlay.setAttribute("aria-label", "Initial administrator setup — myfinance");
       titlebar.textContent = "Initial Admin Setup — myfinance";
       subtitle.textContent = "Create your administrator account to get started.";
       submitBtn.textContent = "Complete Setup & Launch";
@@ -357,6 +418,7 @@
       pwInp.placeholder = "Min 8 characters";
       if (!userInp.value.trim()) userInp.value = "admin";
     } else if (mode === "signup") {
+      if (overlay) overlay.setAttribute("aria-label", "Create a new account — myfinance");
       titlebar.textContent = "Create Account — myfinance";
       subtitle.textContent = "Register a private, isolated personal ledger.";
       modeSigninBtn.className = "btn btn-ghost btn-sm";
@@ -366,6 +428,7 @@
       pwInp.minLength = 8;
       pwInp.placeholder = "Min 8 characters";
     } else {
+      if (overlay) overlay.setAttribute("aria-label", "Sign in to myfinance");
       titlebar.textContent = "Enter Network Password — myfinance";
       subtitle.textContent = "Sign in to access your personal finance ledger.";
       modeSigninBtn.className = "btn btn-primary btn-sm";
@@ -496,7 +559,9 @@
     if (startLockBtn) startLockBtn.classList.toggle("hidden", !showSignOut);
     if (trayLock) {
       trayLock.textContent = status.authenticated ? "🔒" : "🔓";
-      trayLock.title = status.authenticated ? `Signed in as ${uname}` : "Not signed in";
+      const lockLabel = status.authenticated ? `Signed in as ${uname}` : "Not signed in";
+      trayLock.title = lockLabel;
+      trayLock.setAttribute("aria-label", lockLabel);
     }
   }
 
@@ -517,23 +582,31 @@
       showLoginOverlay(true, "signin");
       return;
     }
-    showLoginOverlay(false);
     await loadInitialData();
+    showLoginOverlay(false);
+  }
+
+  async function confirmDiscardBudgetsIfDirty() {
+    if (state.activeTab !== "budget" || !budgetsDirty) return true;
+    const ok = await openConfirmModal(
+      "Discard Unsaved Budget Changes?",
+      "You have unsaved budget limit changes. Continuing will discard them.",
+      "Discard"
+    );
+    if (ok) budgetsDirty = false;
+    return ok;
   }
 
   /* Navigation */
-  function switchTab(tab) {
+  async function switchTab(tab) {
+    if (tab !== state.activeTab) {
+      const ok = await confirmDiscardBudgetsIfDirty();
+      if (!ok) return;
+    }
     state.activeTab = tab;
-    document.querySelectorAll(".nav-item, .taskbar-item").forEach((btn) => {
-      const isActive = btn.dataset.tab === tab;
-      btn.classList.toggle("active", isActive);
-      btn.setAttribute("aria-selected", String(isActive));
-    });
-    document.querySelectorAll(".tab-panel").forEach((panel) => {
-      panel.classList.toggle("active", panel.id === `tab-${tab}`);
-    });
+    syncActiveTabDom(tab);
     setStartMenuOpen(false);
-    runSafe(() => refreshActiveTab());
+    await runSafe(() => refreshActiveTab());
   }
 
   async function loadInitialData() {
@@ -609,7 +682,7 @@
     if (dash.due_recurring_count > 0) {
       alertHtml.push(`
         <div class="alert alert-info">
-          <span>⚡ <strong>${dash.due_recurring_count}</strong> recurring monthly item(s) have not been posted for ${esc(dash.month_label)} yet.</span>
+          <span><span aria-hidden="true">⚡</span> <strong>${dash.due_recurring_count}</strong> recurring monthly item(s) have not been posted for ${esc(dash.month_label)} yet.</span>
           <button type="button" class="btn btn-primary btn-sm" id="banner-post-recurring-btn">Post Due Items</button>
         </div>
       `);
@@ -621,7 +694,7 @@
         w.status === "exceeded"
           ? `<strong>${esc(w.category_name)}</strong> exceeded budget (${w.spent_formatted} / ${w.limit_formatted} ${code}, ${w.utilization_pct}%).`
           : `<strong>${esc(w.category_name)}</strong> is at ${w.utilization_pct}% of monthly limit (${w.remaining_formatted} ${code} left).`;
-      alertHtml.push(`<div class="alert ${cls}"><span>${icon} ${msg}</span><button type="button" class="btn btn-ghost btn-sm" data-goto-tab="budget">Review</button></div>`);
+      alertHtml.push(`<div class="alert ${cls}"><span><span aria-hidden="true">${icon}</span> ${msg}</span><button type="button" class="btn btn-ghost btn-sm" data-goto-tab="budget">Review</button></div>`);
     });
     alertsBox.innerHTML = alertHtml.join("");
 
@@ -679,6 +752,7 @@
     const goal = dash.goals.find((g) => Number(g.progress_pct || 0) < 100) || dash.goals[0];
     const featBox = document.getElementById("featured-goal-card");
     if (goal) {
+      const goalPct = Math.min(100, Math.max(0, Math.round(Number(goal.progress_pct || 0))));
       featBox.classList.remove("hidden");
       featBox.innerHTML = `
         <div class="featured-goal-top">
@@ -691,7 +765,7 @@
             <div class="muted sm">${goal.progress_pct}% funded · Monthly: ${goal.monthly_contribution_formatted} ${code} · ETA: <strong>${esc(goal.estimated_completion_label)}</strong></div>
           </div>
         </div>
-        <div class="progress-track">
+        <div class="progress-track" role="progressbar" aria-label="${esc(goal.name)} progress" aria-valuenow="${goalPct}" aria-valuemin="0" aria-valuemax="100" aria-valuetext="${goal.progress_pct}%">
           <div class="progress-fill" style="width:${Math.min(100, goal.progress_pct)}%"></div>
         </div>
       `;
@@ -723,26 +797,34 @@
           </div>
           <div class="row-gap">
             <button type="button" class="btn btn-primary btn-sm" id="empty-add-tx-btn">+ Add Transaction</button>
-            <button type="button" class="btn btn-ghost btn-sm" id="empty-load-demo-btn">✨ Load Sample Data</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="empty-load-demo-btn"><span aria-hidden="true">✨</span> Load Sample Data</button>
           </div>
         </div>
       `;
       document.getElementById("empty-add-tx-btn").addEventListener("click", () => openTransactionModal(null, "expense"));
       const demoBtn = document.getElementById("empty-load-demo-btn");
-      demoBtn.addEventListener("click", () =>
-        runSafe(() =>
-          withSubmitting(demoBtn, async () => {
-            await api("/api/demo/seed", { method: "POST", body: JSON.stringify({}) });
-            toast("Sample demo data loaded");
-            await loadInitialData();
-          })
-        )
-      );
+      demoBtn.addEventListener("click", () => handleLoadDemoClick(demoBtn));
     } else if (!dash.recent_transactions.length) {
       recentWrap.innerHTML = `<p class="muted sm">No transactions recorded yet — click <strong>+ Add Transaction</strong> when you spend or receive money.</p>`;
     } else {
       recentWrap.innerHTML = renderTransactionsTableHtml(dash.recent_transactions, true);
     }
+  }
+
+  function handleLoadDemoClick(btn) {
+    return runSafe(async () => {
+      const ok = await openConfirmModal(
+        "Load Sample Demo Data",
+        "This will add sample accounts, recurring bills, transactions, goals, and a debt into an empty ledger. Continue?",
+        "Load Demo Data"
+      );
+      if (!ok) return;
+      await withSubmitting(btn, async () => {
+        await api("/api/demo/seed", { method: "POST", body: JSON.stringify({}) });
+        toast("Sample demo data loaded");
+        await loadInitialData();
+      });
+    });
   }
 
   function renderBudgetBarHtml(b) {
@@ -753,32 +835,33 @@
       return `
       <div class="budget-row">
         <div class="budget-row-top">
-          <span>${esc(b.icon)} <strong>${esc(b.category_name)}</strong></span>
+          <span><span aria-hidden="true">${esc(b.icon)}</span> <strong>${esc(b.category_name)}</strong></span>
           <span class="row-gap">
             <span class="num sm">${b.spent_formatted} ${code} spent (no cap)</span>
             <span class="badge ${badgeCls}">${label}</span>
           </span>
         </div>
-        <div class="progress-track">
+        <div class="progress-track" role="progressbar" aria-label="${esc(b.category_name)} budget usage" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100" aria-valuetext="No limit set">
           <div class="progress-fill" style="width:${b.spent_units > 0 ? 100 : 0}%;opacity:${b.spent_units > 0 ? 0.35 : 0}"></div>
         </div>
       </div>
     `;
     }
     const pctClamped = Math.min(100, b.utilization_pct);
+    const pctVal = Math.min(100, Math.max(0, Math.round(Number(b.utilization_pct || 0))));
     const fillCls = b.status === "exceeded" ? "exceeded" : b.status === "warning" ? "warning" : "";
     const badgeCls = b.status === "exceeded" ? "badge-exceeded" : b.status === "warning" ? "badge-warning" : "badge-ok";
     const statusLabel = b.status === "exceeded" ? "Over Limit" : b.status === "warning" ? "Near Limit" : "On Track";
     return `
       <div class="budget-row">
         <div class="budget-row-top">
-          <span>${esc(b.icon)} <strong>${esc(b.category_name)}</strong></span>
+          <span><span aria-hidden="true">${esc(b.icon)}</span> <strong>${esc(b.category_name)}</strong></span>
           <span class="row-gap">
             <span class="num sm">${b.spent_formatted} / ${b.limit_formatted} ${code}</span>
             <span class="badge ${badgeCls}">${b.utilization_pct}% · ${statusLabel}</span>
           </span>
         </div>
-        <div class="progress-track">
+        <div class="progress-track" role="progressbar" aria-label="${esc(b.category_name)} budget usage" aria-valuenow="${pctVal}" aria-valuemin="0" aria-valuemax="100" aria-valuetext="${b.utilization_pct}%">
           <div class="progress-fill ${fillCls}" style="width:${pctClamped}%"></div>
         </div>
       </div>
@@ -812,8 +895,7 @@
     }
   }
 
-  async function loadTransactionsTab() {
-    const seq = ++txRequestSeq;
+  function buildTransactionFilterParams() {
     const scope = document.getElementById("filter-month-scope").value;
     const txType = document.getElementById("filter-type").value;
     const catId = document.getElementById("filter-category").value;
@@ -826,6 +908,12 @@
     if (catId) params.set("category_id", catId);
     if (accId) params.set("account_id", accId);
     if (q) params.set("q", q);
+    return { scope, params };
+  }
+
+  async function loadTransactionsTab() {
+    const seq = ++txRequestSeq;
+    const { params } = buildTransactionFilterParams();
 
     const [txRes, accRes] = await Promise.all([
       api(`/api/transactions?${params.toString()}`),
@@ -886,10 +974,11 @@
         const sign = t.tx_type === "expense" ? "-" : t.tx_type === "income" ? "+" : "⇄ ";
         const amtCls = t.tx_type === "expense" ? "text-danger" : t.tx_type === "income" ? "text-emerald" : "text-info";
         const accText = t.tx_type === "transfer" ? `${esc(t.account_name)} → ${esc(t.to_account_name)}` : esc(t.account_name);
+        const txLabel = esc(t.description || t.category_name || t.tx_date);
         return `
           <tr>
             <td class="num" data-label="Date">${esc(t.tx_date)}</td>
-            <td data-label="Category"><span>${esc(t.category_icon)} ${esc(t.category_name)}</span></td>
+            <td data-label="Category"><span><span aria-hidden="true">${esc(t.category_icon)}</span> ${esc(t.category_name)}</span></td>
             <td data-label="Description">${esc(t.description) || '<span class="muted">—</span>'}</td>
             <td data-label="Account">${accText}</td>
             <td class="amount-col ${amtCls}" data-label="Amount">${sign}${t.amount_formatted} ${code}</td>
@@ -897,8 +986,8 @@
               compact
                 ? ""
                 : `<td class="actions-cell" data-label="Actions">
-                    <button type="button" class="icon-btn" data-edit-tx="${t.id}" title="Edit">✏️</button>
-                    <button type="button" class="icon-btn" data-del-tx="${t.id}" title="Delete">🗑</button>
+                    <button type="button" class="icon-btn" data-edit-tx="${t.id}" title="Edit" aria-label="Edit transaction ${txLabel}"><span aria-hidden="true">✏️</span></button>
+                    <button type="button" class="icon-btn" data-del-tx="${t.id}" title="Delete" aria-label="Delete transaction ${txLabel}"><span aria-hidden="true">🗑</span></button>
                   </td>`
             }
           </tr>
@@ -928,29 +1017,40 @@
   /* Budget Tab */
   async function loadBudgetsTab() {
     const seq = ++budgetsRequestSeq;
-    const scopeEl = document.querySelector('input[name="budget-scope"]:checked');
-    const scope = scopeEl ? scopeEl.value : "month";
-    const targetMonth = scope === "default" ? "default" : state.month;
-    const b = await api(`/api/budgets?month=${encodeURIComponent(targetMonth)}`);
-    if (seq !== budgetsRequestSeq) return;
-    state.budgets = b;
-    applyCurrency({
-      code: b.currency,
-      symbol: b.currency_symbol,
-      decimals: b.currency_decimals,
-    });
-    renderBudgets(b);
+    const saveBtn = document.getElementById("save-budgets-btn");
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      const scopeEl = document.querySelector('input[name="budget-scope"]:checked');
+      const scope = scopeEl ? scopeEl.value : "month";
+      const targetMonth = scope === "default" ? "default" : state.month;
+      const b = await api(`/api/budgets?month=${encodeURIComponent(targetMonth)}`);
+      if (seq !== budgetsRequestSeq) return;
+      state.budgets = b;
+      applyCurrency({
+        code: b.currency,
+        symbol: b.currency_symbol,
+        decimals: b.currency_decimals,
+      });
+      renderBudgets(b);
+    } catch (err) {
+      if (seq === budgetsRequestSeq && saveBtn) {
+        const editableCount = state.budgets ? state.budgets.items.filter((item) => item.category_id !== null).length : 0;
+        saveBtn.disabled = editableCount === 0;
+      }
+      throw err;
+    }
   }
 
   function renderBudgets(b) {
     const code = esc(state.currency.code);
     const step = currencyStep();
+    budgetsDirty = false;
 
     const hasOverride = b.items.some((item) => item.is_month_override);
     document.getElementById("reset-budgets-btn").classList.toggle("hidden", !hasOverride);
 
     document.getElementById("budget-rationale-banner").innerHTML = `
-      <span>💡 <strong>Budget Overview:</strong> Confirmed fixed monthly expenses are
+      <span><span aria-hidden="true">💡</span> <strong>Budget Overview:</strong> Confirmed fixed monthly expenses are
       <strong>${b.confirmed_recurring_expenses_formatted} ${code}</strong> out of
       <strong>${b.planned_monthly_income_formatted} ${code}</strong> planned income — leaving
       <strong>${b.realistic_savings_formatted} ${code}/month (${b.savings_capacity_pct}%)</strong>
@@ -983,7 +1083,8 @@
     const saveBtn = document.getElementById("save-budgets-btn");
     if (saveBtn) saveBtn.disabled = editableCount === 0;
 
-    document.getElementById("budget-categories-list").innerHTML = b.items
+    const budgetListEl = document.getElementById("budget-categories-list");
+    budgetListEl.innerHTML = b.items
       .map((item) => {
         const isUnbudgeted = item.status === "none" || item.status === "unbudgeted";
         const isUncategorized = item.category_id === null;
@@ -1009,6 +1110,7 @@
           ? `Spent: ${item.spent_formatted} ${code} · No limit set`
           : `Spent: ${item.spent_formatted} ${code} · Left: ${item.remaining_formatted} ${code}`;
         const fillWidth = isUnbudgeted ? 0 : Math.min(100, item.utilization_pct);
+        const pctVal = isUnbudgeted ? 0 : Math.min(100, Math.max(0, Math.round(Number(item.utilization_pct || 0))));
         const limitCell = isUncategorized
           ? `<div class="muted sm" style="text-align:center">—</div>`
           : `<input type="number" step="${step}" min="0" class="budget-limit-input"
@@ -1016,14 +1118,14 @@
         return `
           <div class="budget-edit-row">
             <div>
-              <strong>${esc(item.icon)} ${esc(item.category_name)}</strong>${overrideTag}
+              <strong><span aria-hidden="true">${esc(item.icon)}</span> ${esc(item.category_name)}</strong>${overrideTag}
               <div class="muted sm">${subText}</div>
             </div>
             <div>
               ${limitCell}
             </div>
             <div>
-              <div class="progress-track">
+              <div class="progress-track" role="progressbar" aria-label="${esc(item.category_name)} budget usage" aria-valuenow="${pctVal}" aria-valuemin="0" aria-valuemax="100" aria-valuetext="${badgeText}">
                 <div class="progress-fill ${fillCls}" style="width:${fillWidth}%"></div>
               </div>
             </div>
@@ -1034,6 +1136,11 @@
         `;
       })
       .join("");
+    budgetListEl.querySelectorAll(".budget-limit-input").forEach((inp) => {
+      inp.addEventListener("input", () => {
+        budgetsDirty = true;
+      });
+    });
   }
 
   /* Goals & Debts Tab */
@@ -1051,7 +1158,9 @@
     document.getElementById("goals-grid").innerHTML = state.goals.length
       ? state.goals
           .map(
-            (g) => `
+            (g) => {
+              const gPct = Math.min(100, Math.max(0, Math.round(Number(g.progress_pct || 0))));
+              return `
           <div class="goal-card">
             <div class="goal-head">
               <div>
@@ -1059,12 +1168,12 @@
                 <h4 style="margin:6px 0 2px">${esc(g.name)}</h4>
               </div>
               <div class="row-gap">
-                <button type="button" class="icon-btn" data-edit-goal="${g.id}" title="Edit">✏️</button>
-                <button type="button" class="icon-btn" data-del-goal="${g.id}" title="Delete">🗑</button>
+                <button type="button" class="icon-btn" data-edit-goal="${g.id}" title="Edit" aria-label="Edit goal ${esc(g.name)}"><span aria-hidden="true">✏️</span></button>
+                <button type="button" class="icon-btn" data-del-goal="${g.id}" title="Delete" aria-label="Delete goal ${esc(g.name)}"><span aria-hidden="true">🗑</span></button>
               </div>
             </div>
             <div class="num" style="font-size:17px;font-weight:700">${g.current_formatted} / ${g.target_formatted} ${code}</div>
-            <div class="progress-track">
+            <div class="progress-track" role="progressbar" aria-label="${esc(g.name)} progress" aria-valuenow="${gPct}" aria-valuemin="0" aria-valuemax="100" aria-valuetext="${g.progress_pct}%">
               <div class="progress-fill" style="width:${Math.min(100, g.progress_pct)}%"></div>
             </div>
             <div class="muted sm">
@@ -1075,7 +1184,8 @@
             </div>
             <button type="button" class="btn btn-primary btn-sm" data-contrib-goal="${g.id}">+ Contribute</button>
           </div>
-        `
+        `;
+            }
           )
           .join("")
       : '<p class="muted sm">No financial goals yet.</p>';
@@ -1084,6 +1194,7 @@
       ? state.debts
           .map((d) => {
             const statusCls = d.status === "paid" ? "badge-ok" : d.status === "deferred" ? "badge-info" : "badge-warning";
+            const dPct = Math.min(100, Math.max(0, Math.round(Number(d.paid_pct || 0))));
             const payBtn =
               d.remaining_units > 0
                 ? `<button type="button" class="btn btn-primary btn-sm" data-pay-debt="${d.id}">+ Record Payment</button>`
@@ -1096,12 +1207,12 @@
                   <h4 style="margin:6px 0 2px">${esc(d.name)}</h4>
                 </div>
                 <div class="row-gap">
-                  <button type="button" class="icon-btn" data-edit-debt="${d.id}" title="Edit">✏️</button>
-                  <button type="button" class="icon-btn" data-del-debt="${d.id}" title="Delete">🗑</button>
+                  <button type="button" class="icon-btn" data-edit-debt="${d.id}" title="Edit" aria-label="Edit debt ${esc(d.name)}"><span aria-hidden="true">✏️</span></button>
+                  <button type="button" class="icon-btn" data-del-debt="${d.id}" title="Delete" aria-label="Delete debt ${esc(d.name)}"><span aria-hidden="true">🗑</span></button>
                 </div>
               </div>
               <div class="num" style="font-size:17px;font-weight:700">${d.remaining_formatted} ${code} <small class="muted">of ${d.total_formatted}</small></div>
-              <div class="progress-track">
+              <div class="progress-track" role="progressbar" aria-label="${esc(d.name)} payoff progress" aria-valuenow="${dPct}" aria-valuemin="0" aria-valuemax="100" aria-valuetext="${d.paid_pct}%">
                 <div class="progress-fill" style="width:${Math.min(100, d.paid_pct)}%"></div>
               </div>
               <div class="muted sm">
@@ -1178,7 +1289,7 @@
                       : `<span class="badge badge-${esc(c.status)}">${c.utilization_pct}%</span>`;
                   return `
                 <tr>
-                  <td data-label="Category">${esc(c.icon)} ${esc(c.category_name)}</td>
+                  <td data-label="Category"><span aria-hidden="true">${esc(c.icon)}</span> ${esc(c.category_name)}</td>
                   <td class="amount-col" data-label="Spent (${code})">${c.spent_formatted}</td>
                   <td class="amount-col" data-label="Share">${c.share_of_spending_pct}%</td>
                   <td class="amount-col" data-label="Prev Month">${c.prev_spent_formatted}</td>
@@ -1278,7 +1389,7 @@
               <tr>
                 <td data-label="Item"><strong>${esc(r.name)}</strong></td>
                 <td data-label="Type"><span class="badge ${r.tx_type === "income" ? "badge-ok" : "badge-info"}">${esc(r.tx_type)}</span></td>
-                <td data-label="Category">${esc(r.category_icon)} ${esc(r.category_name)}</td>
+                <td data-label="Category"><span aria-hidden="true">${esc(r.category_icon)}</span> ${esc(r.category_name)}</td>
                 <td data-label="Account">${esc(r.account_name)}</td>
                 <td class="num" data-label="Started">${esc(r.start_date) || '<span class="muted">—</span>'}</td>
                 <td class="num" data-label="Billing Day">Day ${r.day_of_month}</td>
@@ -1286,9 +1397,9 @@
                 <td class="num" data-label="Last Applied">${esc(r.last_applied_month) || '<span class="muted">Never</span>'}</td>
                 <td class="amount-col" data-label="Amount">${r.amount_formatted} ${code}</td>
                 <td class="actions-cell" data-label="Actions">
-                  <button type="button" class="icon-btn" data-edit-rec="${r.id}" title="Edit price, start date, or billing day">✏️</button>
-                  <button type="button" class="icon-btn" data-toggle-rec="${r.id}" title="Toggle active">${r.is_active ? "✅" : "⏸"}</button>
-                  <button type="button" class="icon-btn" data-del-rec="${r.id}" title="Delete">🗑</button>
+                  <button type="button" class="icon-btn" data-edit-rec="${r.id}" title="Edit price, start date, or billing day" aria-label="Edit recurring item ${esc(r.name)}"><span aria-hidden="true">✏️</span></button>
+                  <button type="button" class="icon-btn" data-toggle-rec="${r.id}" title="Toggle active" aria-label="${r.is_active ? "Pause" : "Resume"} recurring item ${esc(r.name)}" aria-pressed="${Boolean(r.is_active)}"><span aria-hidden="true">${r.is_active ? "✅" : "⏸"}</span></button>
+                  <button type="button" class="icon-btn" data-del-rec="${r.id}" title="Delete" aria-label="Delete recurring item ${esc(r.name)}"><span aria-hidden="true">🗑</span></button>
                 </td>
               </tr>
             `
@@ -1305,8 +1416,8 @@
       .map(
         (r) => `
         <span class="rule-tag">
-          <code>${esc(r.keyword)}</code> → ${esc(r.category_icon)} ${esc(r.category_name)}
-          <button type="button" data-del-rule="${r.id}" title="Remove rule">✕</button>
+          <code>${esc(r.keyword)}</code> → <span aria-hidden="true">${esc(r.category_icon)}</span> ${esc(r.category_name)}
+          <button type="button" data-del-rule="${r.id}" title="Remove rule" aria-label="Remove rule ${esc(r.keyword)}"><span aria-hidden="true">✕</span></button>
         </span>
       `
       )
@@ -1342,10 +1453,10 @@
         (c) => `
         <span class="rule-tag">
           <span class="legend-dot" style="background:${safeColor(c.color)}"></span>
-          ${esc(c.icon)} ${esc(c.name)}
+          <span aria-hidden="true">${esc(c.icon)}</span> ${esc(c.name)}
           <span class="badge ${c.kind === "income" ? "badge-ok" : "badge-info"}">${esc(c.kind)}</span>
-          <button type="button" data-edit-cat="${c.id}" title="Edit category">✎</button>
-          <button type="button" data-del-cat="${c.id}" title="Delete category">✕</button>
+          <button type="button" data-edit-cat="${c.id}" title="Edit category" aria-label="Edit category ${esc(c.name)}"><span aria-hidden="true">✎</span></button>
+          <button type="button" data-del-cat="${c.id}" title="Delete category" aria-label="Delete category ${esc(c.name)}"><span aria-hidden="true">✕</span></button>
         </span>
       `
       )
@@ -1434,12 +1545,14 @@
         });
       });
     } catch (err) {
+      if (seq !== usersRequestSeq) return;
       box.innerHTML = `<p class="muted sm">${esc(err.message)}</p>`;
     }
   }
 
   /* Modals */
   function openModal(title, html) {
+    setStartMenuOpen(false);
     if (confirmResolver) {
       const resolve = confirmResolver;
       confirmResolver = null;
@@ -1460,6 +1573,7 @@
 
   function closeModal() {
     const backdrop = document.getElementById("modal-backdrop");
+    const wasOpen = backdrop && !backdrop.classList.contains("hidden");
     backdrop.classList.add("hidden");
     backdrop.setAttribute("aria-hidden", "true");
     syncBackgroundInert();
@@ -1468,13 +1582,27 @@
       confirmResolver = null;
       resolve(false);
     }
-    if (lastFocusedEl && typeof lastFocusedEl.focus === "function") {
-      lastFocusedEl.focus();
-      lastFocusedEl = null;
+    const target = lastFocusedEl;
+    lastFocusedEl = null;
+    if (!wasOpen) return;
+    if (target && document.contains(target) && typeof target.focus === "function" && target.getClientRects().length > 0) {
+      target.focus();
+    } else {
+      const activePanel = document.querySelector(".tab-panel.active");
+      const fallback =
+        (activePanel && activePanel.querySelector("h1, h2, h3, button:not([disabled]), [tabindex]")) ||
+        document.querySelector(".content") ||
+        document.body;
+      if (fallback) {
+        if (!fallback.hasAttribute("tabindex") && !/^(BUTTON|A|INPUT|SELECT|TEXTAREA)$/.test(fallback.tagName)) {
+          fallback.setAttribute("tabindex", "-1");
+        }
+        if (typeof fallback.focus === "function") fallback.focus();
+      }
     }
   }
 
-  function openConfirmModal(title, message, confirmLabel = "OK") {
+  function openConfirmModal(title, message, confirmLabel = "OK", cancelLabel = "Cancel") {
     return new Promise((resolve) => {
       openModal(
         title,
@@ -1482,7 +1610,7 @@
         <div class="stack-md">
           <p style="margin:0">${esc(message)}</p>
           <div class="row-gap" style="justify-content:flex-end">
-            <button type="button" class="btn btn-ghost" id="confirm-cancel-btn">Cancel</button>
+            <button type="button" class="btn btn-ghost" id="confirm-cancel-btn">${esc(cancelLabel)}</button>
             <button type="button" class="btn btn-primary" id="confirm-ok-btn">${esc(confirmLabel)}</button>
           </div>
         </div>
@@ -1547,10 +1675,10 @@
       existing ? "Edit Transaction" : "Add Transaction",
       `
       <form id="tx-form" class="stack-md">
-        <div class="seg-control">
-          <button type="button" class="seg-btn ${txType === "expense" ? "active" : ""}" data-tx-type="expense">Expense</button>
-          <button type="button" class="seg-btn ${txType === "income" ? "active" : ""}" data-tx-type="income">Income</button>
-          <button type="button" class="seg-btn ${txType === "transfer" ? "active" : ""}" data-tx-type="transfer">Transfer</button>
+        <div class="seg-control" role="group" aria-label="Transaction type">
+          <button type="button" class="seg-btn ${txType === "expense" ? "active" : ""}" aria-pressed="${txType === "expense"}" data-tx-type="expense">Expense</button>
+          <button type="button" class="seg-btn ${txType === "income" ? "active" : ""}" aria-pressed="${txType === "income"}" data-tx-type="income">Income</button>
+          <button type="button" class="seg-btn ${txType === "transfer" ? "active" : ""}" aria-pressed="${txType === "transfer"}" data-tx-type="transfer">Transfer</button>
         </div>
         <input type="hidden" id="tx-type-input" value="${esc(txType)}" />
 
@@ -1567,7 +1695,7 @@
 
         <label class="field">
           <span>Description</span>
-          <input type="text" id="tx-desc" value="${existing ? esc(existing.description) : ""}" placeholder="e.g. Coffee, Grocery run, Internet bill..." />
+          <input type="text" id="tx-desc" maxlength="500" value="${existing ? esc(existing.description) : ""}" placeholder="e.g. Coffee, Grocery run, Internet bill..." />
           <div id="tx-auto-hint" class="auto-hint"></div>
         </label>
 
@@ -1590,7 +1718,7 @@
           </select>
         </label>
 
-        <div id="tx-form-err" class="form-error hidden"></div>
+        <div id="tx-form-err" class="form-error hidden" role="alert"></div>
         <button type="submit" class="btn btn-primary btn-full">${existing ? "Save Changes" : "Save Transaction"}</button>
       </form>
       `
@@ -1615,8 +1743,9 @@
         toAccField.classList.add("hidden");
         accLabel.textContent = "Account / Payment Method";
         const filtered = state.categories.filter((c) => c.kind === t);
-        const uncatOption = existing && existing.category_id === null
-          ? `<option value="" selected>Uncategorized</option>`
+        const needsUncat = (existing && existing.category_id === null) || filtered.length === 0;
+        const uncatOption = needsUncat
+          ? `<option value="" ${!existing || existing.category_id === null ? "selected" : ""}>Uncategorized</option>`
           : "";
         catSelect.innerHTML =
           uncatOption +
@@ -1630,8 +1759,11 @@
 
     document.querySelectorAll(".seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
-        document.querySelectorAll(".seg-btn").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
+        document.querySelectorAll(".seg-btn").forEach((b) => {
+          const active = b === btn;
+          b.classList.toggle("active", active);
+          b.setAttribute("aria-pressed", String(active));
+        });
         typeInput.value = btn.dataset.txType;
         userManuallyPickedCat = false;
         hintEl.textContent = "";
@@ -1678,6 +1810,7 @@
       e.preventDefault();
       const errBox = document.getElementById("tx-form-err");
       errBox.classList.add("hidden");
+      let saved = false;
       await withSubmitting(form, async () => {
         try {
           const payload = {
@@ -1696,17 +1829,22 @@
             await api("/api/transactions", { method: "POST", body: JSON.stringify(payload) });
             toast("Transaction saved");
           }
-          closeModal();
-          if (!["overview", "transactions", "settings"].includes(state.activeTab)) {
-            const accRes = await api("/api/accounts");
-            state.accounts = accRes.accounts;
-          }
-          await refreshActiveTab();
+          saved = true;
         } catch (err) {
           errBox.textContent = err.message;
           errBox.classList.remove("hidden");
         }
       });
+      if (saved) {
+        closeModal();
+        await runSafe(async () => {
+          if (!["overview", "transactions", "settings"].includes(state.activeTab)) {
+            const accRes = await api("/api/accounts");
+            state.accounts = accRes.accounts;
+          }
+          await refreshActiveTab();
+        });
+      }
     });
   }
 
@@ -1718,8 +1856,8 @@
       existing ? "Edit Goal" : "New Financial Goal",
       `
       <form id="goal-form" class="stack-md">
-        <label class="field"><span>Goal Name</span><input type="text" id="g-name" value="${existing ? esc(existing.name) : ""}" required placeholder="e.g. Emergency Fund, Car, Laptop..." /></label>
-        <label class="field"><span>Category</span><input type="text" id="g-cat" value="${existing ? esc(existing.category) : "Savings"}" /></label>
+        <label class="field"><span>Goal Name</span><input type="text" id="g-name" maxlength="100" value="${existing ? esc(existing.name) : ""}" required placeholder="e.g. Emergency Fund, Car, Laptop..." /></label>
+        <label class="field"><span>Category</span><input type="text" id="g-cat" maxlength="60" value="${existing ? esc(existing.category) : "Savings"}" /></label>
         <div class="form-grid-2">
           <label class="field"><span>Target (${code})</span><input type="number" step="${step}" min="${minAmt}" id="g-target" value="${existing ? fmtFixed(existing.target) : ""}" required /></label>
           <label class="field"><span>Current Saved (${code})</span><input type="number" step="${step}" min="0" id="g-current" value="${existing ? fmtFixed(existing.current) : currencyPlaceholder()}" /></label>
@@ -1728,8 +1866,8 @@
           <label class="field"><span>Monthly Contribution (${code})</span><input type="number" step="${step}" min="0" id="g-monthly" value="${existing ? fmtFixed(existing.monthly_contribution) : currencyPlaceholder()}" /></label>
           <label class="field"><span>Target Month (optional)</span><input type="month" id="g-deadline" value="${existing ? esc(existing.deadline) : ""}" /></label>
         </div>
-        <label class="field"><span>Notes</span><input type="text" id="g-notes" value="${existing ? esc(existing.notes) : ""}" /></label>
-        <div id="goal-form-err" class="form-error hidden"></div>
+        <label class="field"><span>Notes</span><input type="text" id="g-notes" maxlength="500" value="${existing ? esc(existing.notes) : ""}" /></label>
+        <div id="goal-form-err" class="form-error hidden" role="alert"></div>
         <button type="submit" class="btn btn-primary btn-full">${existing ? "Save Goal" : "Create Goal"}</button>
       </form>
       `
@@ -1740,6 +1878,7 @@
       e.preventDefault();
       const errBox = document.getElementById("goal-form-err");
       errBox.classList.add("hidden");
+      let saved = false;
       await withSubmitting(form, async () => {
         try {
           const payload = {
@@ -1758,13 +1897,16 @@
             await api("/api/goals", { method: "POST", body: JSON.stringify(payload) });
             toast("Goal created");
           }
-          closeModal();
-          await loadGoalsTab();
+          saved = true;
         } catch (err) {
           errBox.textContent = err.message;
           errBox.classList.remove("hidden");
         }
       });
+      if (saved) {
+        closeModal();
+        await runSafe(() => loadGoalsTab());
+      }
     });
   }
 
@@ -1780,7 +1922,7 @@
           <span>Amount to Add (${code})</span>
           <input type="number" step="${step}" id="contrib-amt" value="${goal.monthly_contribution > 0 ? fmtFixed(goal.monthly_contribution) : ""}" required />
         </label>
-        <div id="contrib-form-err" class="form-error hidden"></div>
+        <div id="contrib-form-err" class="form-error hidden" role="alert"></div>
         <button type="submit" class="btn btn-primary btn-full">Update Goal Progress</button>
       </form>
       `
@@ -1790,6 +1932,7 @@
       e.preventDefault();
       const errBox = document.getElementById("contrib-form-err");
       errBox.classList.add("hidden");
+      let saved = false;
       await withSubmitting(form, async () => {
         try {
           await api(`/api/goals/${goal.id}/contribute`, {
@@ -1797,13 +1940,16 @@
             body: JSON.stringify({ amount: document.getElementById("contrib-amt").value }),
           });
           toast("Goal progress updated");
-          closeModal();
-          await loadGoalsTab();
+          saved = true;
         } catch (err) {
           errBox.textContent = err.message;
           errBox.classList.remove("hidden");
         }
       });
+      if (saved) {
+        closeModal();
+        await runSafe(() => loadGoalsTab());
+      }
     });
   }
 
@@ -1814,7 +1960,7 @@
       existing ? "Edit Debt" : "Add Debt / Obligation",
       `
       <form id="debt-form" class="stack-md">
-        <label class="field"><span>Name</span><input type="text" id="d-name" value="${existing ? esc(existing.name) : ""}" required /></label>
+        <label class="field"><span>Name</span><input type="text" id="d-name" maxlength="100" value="${existing ? esc(existing.name) : ""}" required /></label>
         <div class="form-grid-2">
           <label class="field"><span>Total (${code})</span><input type="number" step="${step}" min="0" id="d-total" value="${existing ? fmtFixed(existing.total) : ""}" required /></label>
           <label class="field"><span>Remaining (${code})</span><input type="number" step="${step}" min="0" id="d-rem" value="${existing ? fmtFixed(existing.remaining) : ""}" required /></label>
@@ -1830,8 +1976,8 @@
             </select>
           </label>
         </div>
-        <label class="field"><span>Notes</span><input type="text" id="d-notes" value="${existing ? esc(existing.notes) : ""}" /></label>
-        <div id="debt-form-err" class="form-error hidden"></div>
+        <label class="field"><span>Notes</span><input type="text" id="d-notes" maxlength="500" value="${existing ? esc(existing.notes) : ""}" /></label>
+        <div id="debt-form-err" class="form-error hidden" role="alert"></div>
         <button type="submit" class="btn btn-primary btn-full">${existing ? "Save Debt" : "Add Debt"}</button>
       </form>
       `
@@ -1841,6 +1987,7 @@
       e.preventDefault();
       const errBox = document.getElementById("debt-form-err");
       errBox.classList.add("hidden");
+      let saved = false;
       await withSubmitting(form, async () => {
         try {
           const payload = {
@@ -1858,13 +2005,16 @@
             await api("/api/debts", { method: "POST", body: JSON.stringify(payload) });
             toast("Debt added");
           }
-          closeModal();
-          await loadGoalsTab();
+          saved = true;
         } catch (err) {
           errBox.textContent = err.message;
           errBox.classList.remove("hidden");
         }
       });
+      if (saved) {
+        closeModal();
+        await runSafe(() => loadGoalsTab());
+      }
     });
   }
 
@@ -1882,7 +2032,7 @@
           <span>Payment Amount (${code})</span>
           <input type="number" step="${step}" min="${minAmt}" id="pay-debt-amt" value="${fmtFixed(defaultPay)}" required />
         </label>
-        <div id="pay-debt-err" class="form-error hidden"></div>
+        <div id="pay-debt-err" class="form-error hidden" role="alert"></div>
         <button type="submit" class="btn btn-primary btn-full">Apply Payment</button>
       </form>
       `
@@ -1892,6 +2042,7 @@
       e.preventDefault();
       const errBox = document.getElementById("pay-debt-err");
       errBox.classList.add("hidden");
+      let saved = false;
       await withSubmitting(form, async () => {
         try {
           const updated = await api(`/api/debts/${debt.id}/pay`, {
@@ -1899,13 +2050,16 @@
             body: JSON.stringify({ amount: document.getElementById("pay-debt-amt").value }),
           });
           toast(updated.status === "paid" ? `${debt.name} marked as paid!` : "Debt payment recorded");
-          closeModal();
-          await loadGoalsTab();
+          saved = true;
         } catch (err) {
           errBox.textContent = err.message;
           errBox.classList.remove("hidden");
         }
       });
+      if (saved) {
+        closeModal();
+        await runSafe(() => loadGoalsTab());
+      }
     });
   }
 
@@ -1921,7 +2075,7 @@
           <span>Actual Current Balance (${code})</span>
           <input type="number" step="${step}" id="rec-bal" value="${fmtFixed(account.balance)}" required />
         </label>
-        <div id="rec-bal-err" class="form-error hidden"></div>
+        <div id="rec-bal-err" class="form-error hidden" role="alert"></div>
         <button type="submit" class="btn btn-primary btn-full">Update Balance</button>
       </form>
       `
@@ -1931,6 +2085,7 @@
       e.preventDefault();
       const errBox = document.getElementById("rec-bal-err");
       errBox.classList.add("hidden");
+      let saved = false;
       await withSubmitting(form, async () => {
         try {
           await api(`/api/accounts/${account.id}/reconcile`, {
@@ -1938,17 +2093,22 @@
             body: JSON.stringify({ balance: document.getElementById("rec-bal").value }),
           });
           toast(`${account.name} balance updated`);
-          closeModal();
-          if (!["overview", "transactions", "settings"].includes(state.activeTab)) {
-            const accRes = await api("/api/accounts");
-            state.accounts = accRes.accounts;
-          }
-          await refreshActiveTab();
+          saved = true;
         } catch (err) {
           errBox.textContent = err.message;
           errBox.classList.remove("hidden");
         }
       });
+      if (saved) {
+        closeModal();
+        await runSafe(async () => {
+          if (!["overview", "transactions", "settings"].includes(state.activeTab)) {
+            const accRes = await api("/api/accounts");
+            state.accounts = accRes.accounts;
+          }
+          await refreshActiveTab();
+        });
+      }
     });
   }
 
@@ -1960,7 +2120,7 @@
       existing ? `Edit Account — ${existing.name}` : "Add Account",
       `
       <form id="acc-form" class="stack-md">
-        <label class="field"><span>Account Name</span><input type="text" id="a-name" value="${existing ? esc(existing.name) : ""}" required placeholder="e.g. Savings Account, Credit Card" /></label>
+        <label class="field"><span>Account Name</span><input type="text" id="a-name" maxlength="100" value="${existing ? esc(existing.name) : ""}" required placeholder="e.g. Savings Account, Credit Card" /></label>
         <label class="field">
           <span>Type</span>
           <select id="a-type">
@@ -1976,7 +2136,7 @@
             ? `<label class="inline-check"><input type="checkbox" id="a-active" ${existing.is_active ? "checked" : ""} /><span>Account is active</span></label>`
             : `<label class="field"><span>Opening Balance (${code})</span><input type="number" step="${step}" id="a-bal" value="${currencyPlaceholder()}" required /></label>`
         }
-        <div id="acc-form-err" class="form-error hidden"></div>
+        <div id="acc-form-err" class="form-error hidden" role="alert"></div>
         <button type="submit" class="btn btn-primary btn-full">${existing ? "Save Changes" : "Create Account"}</button>
       </form>
       `
@@ -1986,6 +2146,7 @@
       e.preventDefault();
       const errBox = document.getElementById("acc-form-err");
       errBox.classList.add("hidden");
+      let saved = false;
       await withSubmitting(form, async () => {
         try {
           if (existing) {
@@ -2009,13 +2170,16 @@
             });
             toast("Account created");
           }
-          closeModal();
-          await loadSettingsTab();
+          saved = true;
         } catch (err) {
           errBox.textContent = err.message;
           errBox.classList.remove("hidden");
         }
       });
+      if (saved) {
+        closeModal();
+        await runSafe(() => loadSettingsTab());
+      }
     });
   }
 
@@ -2027,7 +2191,7 @@
       isEdit ? "Edit Category" : "Add Custom Category",
       `
       <form id="cat-form" class="stack-md">
-        <label class="field"><span>Category Name</span><input type="text" id="c-name" value="${isEdit ? esc(existing.name) : ""}" required placeholder="e.g. Health & Fitness" /></label>
+        <label class="field"><span>Category Name</span><input type="text" id="c-name" maxlength="100" value="${isEdit ? esc(existing.name) : ""}" required placeholder="e.g. Health & Fitness" /></label>
         <div class="form-grid-3">
           <label class="field">
             <span>Kind</span>
@@ -2036,7 +2200,7 @@
               <option value="income"${isEdit && existing.kind === "income" ? " selected" : ""}>Income</option>
             </select>
           </label>
-          <label class="field"><span>Icon</span><input type="text" id="c-icon" value="${isEdit ? esc(existing.icon) : "🏷️"}" maxlength="6" /></label>
+          <label class="field"><span>Icon</span><input type="text" id="c-icon" value="${isEdit ? esc(existing.icon) : "🏷️"}" maxlength="12" /></label>
           <label class="field"><span>Color</span><input type="color" id="c-color" value="${isEdit ? esc(existing.color) : "#008080"}" /></label>
         </div>
         ${isEdit ? "" : `
@@ -2044,7 +2208,7 @@
           <span>Default Monthly Limit (${code}, optional)</span>
           <input type="number" step="${step}" min="0" id="c-limit" value="${currencyPlaceholder()}" />
         </label>`}
-        <div id="cat-form-err" class="form-error hidden"></div>
+        <div id="cat-form-err" class="form-error hidden" role="alert"></div>
         <button type="submit" class="btn btn-primary btn-full">${isEdit ? "Save Changes" : "Create Category"}</button>
       </form>
       `
@@ -2052,10 +2216,15 @@
 
     const kindSel = document.getElementById("c-kind");
     const limitWrap = document.getElementById("c-limit-wrap");
-    if (limitWrap) {
-      kindSel.addEventListener("change", () => {
-        limitWrap.classList.toggle("hidden", kindSel.value !== "expense");
-      });
+    const limitInp = document.getElementById("c-limit");
+    if (limitWrap && limitInp) {
+      const syncLimitVisibility = () => {
+        const hide = kindSel.value !== "expense";
+        limitWrap.classList.toggle("hidden", hide);
+        limitInp.disabled = hide;
+      };
+      syncLimitVisibility();
+      kindSel.addEventListener("change", syncLimitVisibility);
     }
 
     const form = document.getElementById("cat-form");
@@ -2063,6 +2232,7 @@
       e.preventDefault();
       const errBox = document.getElementById("cat-form-err");
       errBox.classList.add("hidden");
+      let saved = false;
       await withSubmitting(form, async () => {
         try {
           const payload = {
@@ -2081,13 +2251,16 @@
             await api("/api/categories", { method: "POST", body: JSON.stringify(payload) });
             toast("Category created");
           }
-          closeModal();
-          await loadSettingsTab();
+          saved = true;
         } catch (err) {
           errBox.textContent = err.message;
           errBox.classList.remove("hidden");
         }
       });
+      if (saved) {
+        closeModal();
+        await runSafe(() => loadSettingsTab());
+      }
     });
   }
 
@@ -2105,7 +2278,7 @@
       existing ? "Edit Recurring Monthly Item" : "Add Recurring Monthly Item",
       `
       <form id="rec-form" class="stack-md">
-        <label class="field"><span>Name</span><input type="text" id="r-name" value="${existing ? esc(existing.name) : ""}" required placeholder="e.g. Gym Membership, Netflix, Fiber Internet" /></label>
+        <label class="field"><span>Name</span><input type="text" id="r-name" maxlength="100" value="${existing ? esc(existing.name) : ""}" required placeholder="e.g. Gym Membership, Netflix, Fiber Internet" /></label>
         <div class="form-grid-2">
           <label class="field">
             <span>Type</span>
@@ -2130,12 +2303,12 @@
           <label class="field"><span>Start Date</span><input type="date" id="r-start" value="${esc(startDefault)}" /></label>
           <label class="field"><span>Billing Day of Month (1–31)</span><input type="number" min="1" max="31" id="r-day" value="${defaultDay}" required /></label>
         </div>
-        <label class="field"><span>Notes</span><input type="text" id="r-notes" value="${existing ? esc(existing.notes) : ""}" placeholder="Optional note (e.g. billed to card/bank)" /></label>
+        <label class="field"><span>Notes</span><input type="text" id="r-notes" maxlength="500" value="${existing ? esc(existing.notes) : ""}" placeholder="Optional note (e.g. billed to card/bank)" /></label>
         <label class="inline-check" id="r-sync-wrap">
           <input type="checkbox" id="r-sync-budget" checked />
           <span>Update default Monthly Budget to match active fixed payments</span>
         </label>
-        <div id="rec-form-err" class="form-error hidden"></div>
+        <div id="rec-form-err" class="form-error hidden" role="alert"></div>
         <button type="submit" class="btn btn-primary btn-full">${existing ? "Save Changes" : "Save Recurring Item"}</button>
       </form>
       `
@@ -2149,10 +2322,10 @@
     function refreshRecCategories() {
       const kind = typeSel.value;
       const filtered = state.categories.filter((c) => c.kind === kind);
-      const uncatOption =
-        existing && existing.category_id === null
-          ? `<option value="" selected>Uncategorized</option>`
-          : "";
+      const needsUncat = (existing && existing.category_id === null) || filtered.length === 0;
+      const uncatOption = needsUncat
+        ? `<option value="" ${!existing || existing.category_id === null ? "selected" : ""}>Uncategorized</option>`
+        : "";
       catSel.innerHTML =
         uncatOption +
         filtered
@@ -2176,6 +2349,8 @@
       e.preventDefault();
       const errBox = document.getElementById("rec-form-err");
       errBox.classList.add("hidden");
+      const shouldSync = Boolean(document.getElementById("r-sync-budget").checked);
+      let saved = false;
       await withSubmitting(form, async () => {
         try {
           const payload = {
@@ -2195,16 +2370,23 @@
             await api("/api/recurring", { method: "POST", body: JSON.stringify(payload) });
             toast("Recurring item added");
           }
-          if (document.getElementById("r-sync-budget").checked) {
-            await api("/api/budgets/sync-recurring", { method: "POST", body: JSON.stringify({}) });
-          }
-          closeModal();
-          await loadSettingsTab();
+          saved = true;
         } catch (err) {
           errBox.textContent = err.message;
           errBox.classList.remove("hidden");
         }
       });
+      if (saved) {
+        closeModal();
+        if (shouldSync) {
+          try {
+            await api("/api/budgets/sync-recurring", { method: "POST", body: JSON.stringify({}) });
+          } catch (syncErr) {
+            toast(`Recurring item saved, but budget sync failed: ${syncErr.message}`, true);
+          }
+        }
+        await runSafe(() => loadSettingsTab());
+      }
     });
   }
 
@@ -2218,10 +2400,45 @@
     });
 
     const startBtn = document.getElementById("start-btn");
+    const startMenu = document.getElementById("start-menu");
     startBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      const isOpen = !document.getElementById("start-menu").classList.contains("hidden");
-      setStartMenuOpen(!isOpen);
+      const isOpen = !startMenu.classList.contains("hidden");
+      setStartMenuOpen(!isOpen, isOpen);
+    });
+
+    startBtn.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        if (startMenu.classList.contains("hidden")) {
+          setStartMenuOpen(true);
+        }
+        const items = getStartMenuItems();
+        if (items.length) {
+          (e.key === "ArrowUp" ? items[items.length - 1] : items[0]).focus();
+        }
+      }
+    });
+
+    startMenu.addEventListener("keydown", (e) => {
+      const items = getStartMenuItems();
+      if (!items.length) return;
+      const idx = items.indexOf(document.activeElement);
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        items[(idx + 1 + items.length) % items.length].focus();
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        items[(idx - 1 + items.length) % items.length].focus();
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        items[0].focus();
+      } else if (e.key === "End") {
+        e.preventDefault();
+        items[items.length - 1].focus();
+      } else if (e.key === "Tab") {
+        setStartMenuOpen(false);
+      }
     });
 
     document.addEventListener("click", (e) => {
@@ -2240,8 +2457,10 @@
           handleDialogFocusTrap(loginOverlay, e);
         }
       } else if (e.key === "Escape") {
-        setStartMenuOpen(false);
-        if (backdrop && !backdrop.classList.contains("hidden")) {
+        if (startMenu && !startMenu.classList.contains("hidden")) {
+          e.preventDefault();
+          setStartMenuOpen(false, true);
+        } else if (backdrop && !backdrop.classList.contains("hidden")) {
           closeModal();
         }
       } else if (e.altKey && (e.key === "n" || e.key === "N")) {
@@ -2310,10 +2529,10 @@
       const row = document.createElement("div");
       row.className = "reg-bill-row";
       row.innerHTML = `
-        <input type="text" class="bill-name" placeholder="Bill (e.g. Rent)" aria-label="Bill name" />
+        <input type="text" class="bill-name" maxlength="100" placeholder="Bill (e.g. Rent)" aria-label="Bill name" />
         <input type="number" step="${currencyStep(info.decimals)}" min="0" class="bill-amount" placeholder="${esc(info.code)}" aria-label="Monthly bill amount" />
         <input type="number" min="1" max="31" class="bill-day" value="1" placeholder="Day" aria-label="Billing day of month (1 to 31)" title="Billing day of month (1–31; months with fewer days clamp to last day)" />
-        <button type="button" class="btn btn-danger btn-sm reg-remove-bill" title="Remove bill" aria-label="Remove bill">✕</button>
+        <button type="button" class="btn btn-danger btn-sm reg-remove-bill" title="Remove bill" aria-label="Remove bill"><span aria-hidden="true">✕</span></button>
       `;
       row.querySelector(".reg-remove-bill").addEventListener("click", () => {
         row.remove();
@@ -2351,13 +2570,17 @@
             if (password !== loginPwConfirmInput.value) {
               throw new Error("Passwords do not match");
             }
-            const fixedBills = Array.from(document.querySelectorAll(".reg-bill-row"))
-              .map((row) => ({
-                name: row.querySelector(".bill-name").value.trim(),
-                amount: row.querySelector(".bill-amount").value,
-                day_of_month: row.querySelector(".bill-day").value || 1,
-              }))
-              .filter((b) => b.name && b.amount);
+            const fixedBills = [];
+            for (const row of document.querySelectorAll(".reg-bill-row")) {
+              const name = row.querySelector(".bill-name").value.trim();
+              const amount = row.querySelector(".bill-amount").value.trim();
+              const day = row.querySelector(".bill-day").value || "1";
+              if (!name && !amount) continue;
+              if (!name || !amount) {
+                throw new Error("Please complete both the bill name and amount for each bill row, or remove incomplete rows.");
+              }
+              fixedBills.push({ name, amount, day_of_month: day });
+            }
             const endpoint = authMode === "setup" ? "/api/auth/setup" : "/api/auth/register";
             await api(endpoint, {
               method: "POST",
@@ -2413,9 +2636,9 @@
           "Add User",
           `
           <form id="modal-add-user-form" class="stack-md">
-            <label class="field"><span>Username (a-z, 0-9, _, -)</span><input type="text" id="u-username" required placeholder="e.g. alex" /></label>
-            <label class="field"><span>Display Name</span><input type="text" id="u-display" placeholder="Optional" /></label>
-            <label class="field"><span>Password (min 8 chars)</span><input type="password" id="u-password" required minlength="8" placeholder="Min 8 characters" /></label>
+            <label class="field"><span>Username (a-z, 0-9, _, -)</span><input type="text" id="u-username" maxlength="32" required placeholder="e.g. alex" /></label>
+            <label class="field"><span>Display Name</span><input type="text" id="u-display" maxlength="64" placeholder="Optional" /></label>
+            <label class="field"><span>Password (min 8 chars)</span><input type="password" id="u-password" maxlength="1024" required minlength="8" placeholder="Min 8 characters" /></label>
             <div class="modal-actions">
               <button type="button" class="btn btn-ghost" data-close-modal>Cancel</button>
               <button type="submit" class="btn btn-primary">Create User</button>
@@ -2602,17 +2825,20 @@
       }
     });
 
-    document.getElementById("prev-month-btn").addEventListener("click", () => {
+    document.getElementById("prev-month-btn").addEventListener("click", async () => {
+      if (!(await confirmDiscardBudgetsIfDirty())) return;
       state.month = shiftMonth(state.month, -1);
-      runSafe(() => refreshActiveTab());
+      await runSafe(() => refreshActiveTab());
     });
-    document.getElementById("next-month-btn").addEventListener("click", () => {
+    document.getElementById("next-month-btn").addEventListener("click", async () => {
+      if (!(await confirmDiscardBudgetsIfDirty())) return;
       state.month = shiftMonth(state.month, 1);
-      runSafe(() => refreshActiveTab());
+      await runSafe(() => refreshActiveTab());
     });
-    document.getElementById("today-month-btn").addEventListener("click", () => {
+    document.getElementById("today-month-btn").addEventListener("click", async () => {
+      if (!(await confirmDiscardBudgetsIfDirty())) return;
       state.month = currentMonthStr();
-      runSafe(() => refreshActiveTab());
+      await runSafe(() => refreshActiveTab());
     });
 
     document.getElementById("open-add-tx-btn").addEventListener("click", () => openTransactionModal(null, "expense"));
@@ -2661,7 +2887,27 @@
     );
 
     document.querySelectorAll('input[name="budget-scope"]').forEach((radio) => {
-      radio.addEventListener("change", () => runSafe(loadBudgetsTab));
+      radio.addEventListener("change", async () => {
+        if (budgetScopePromptActive) return;
+        if (budgetsDirty) {
+          budgetScopePromptActive = true;
+          const prevScope = state.budgets && state.budgets.month === "default" ? "default" : "month";
+          const ok = await openConfirmModal(
+            "Discard Unsaved Budget Changes?",
+            "You have unsaved budget limit changes. Switching scope will discard them.",
+            "Discard"
+          );
+          if (!ok) {
+            const prevRadio = document.querySelector(`input[name="budget-scope"][value="${prevScope}"]`);
+            if (prevRadio) prevRadio.checked = true;
+            budgetScopePromptActive = false;
+            return;
+          }
+          budgetsDirty = false;
+          budgetScopePromptActive = false;
+        }
+        await runSafe(loadBudgetsTab);
+      });
     });
 
     const saveBudgetsBtn = document.getElementById("save-budgets-btn");
@@ -2671,13 +2917,17 @@
         toast("No expense categories available to budget", true);
         return;
       }
+      if (!state.budgets || !state.budgets.month) {
+        toast("Budgets are still loading", true);
+        return;
+      }
       for (const inp of inputs) {
         if (!inp.reportValidity()) return;
       }
-      runSafe(() =>
-        withSubmitting(saveBudgetsBtn, async () => {
-          const scope = document.querySelector('input[name="budget-scope"]:checked').value;
-          const targetMonth = scope === "default" ? "default" : state.month;
+      const targetMonth = state.budgets.month;
+      const isDefault = targetMonth === "default";
+      runSafe(async () => {
+        await withSubmitting(saveBudgetsBtn, async () => {
           const entries = inputs.map((inp) => ({
             category_id: Number(inp.dataset.catId),
             limit: inp.value.trim() === "" ? "0" : inp.value,
@@ -2686,10 +2936,11 @@
             method: "PUT",
             body: JSON.stringify({ month: targetMonth, entries }),
           });
-          toast(scope === "default" ? "Saved default monthly budget template" : `Saved budget limits for ${formatMonthLabel(state.month)}`);
-          await loadBudgetsTab();
-        })
-      );
+          budgetsDirty = false;
+          toast(isDefault ? "Saved default monthly budget template" : `Saved budget limits for ${formatMonthLabel(targetMonth)}`);
+        });
+        await loadBudgetsTab();
+      });
     });
 
     document.getElementById("open-add-goal-btn").addEventListener("click", () => openGoalModal(null));
@@ -2754,9 +3005,24 @@
       runSafe(() =>
         withSubmitting(currencyForm, async () => {
           const code = document.getElementById("setting-currency").value;
+          const hasActivity = Boolean(
+            (state.dashboard && state.dashboard.has_activity) ||
+            state.recurring.length > 0 ||
+            state.transactions.length > 0
+          );
+          let requantize = false;
+          if (code !== state.currency.code && hasActivity) {
+            requantize = await openConfirmModal(
+              "Re-quantize Existing Amounts?",
+              `You are switching currency from ${state.currency.code} to ${code}. Re-quantize existing stored amounts to ${code}'s decimal precision, or keep existing amounts unchanged?`,
+              "Re-quantize",
+              "Keep Unchanged"
+            );
+          }
+          const payload = requantize ? { currency: code, requantize: true } : { currency: code };
           const res = await api("/api/settings", {
             method: "PUT",
-            body: JSON.stringify({ currency: code }),
+            body: JSON.stringify(payload),
           });
           applyCurrency({
             code: res.currency,
@@ -2764,7 +3030,11 @@
             decimals: res.currency_decimals,
             name: res.currency_name,
           });
-          toast(`Currency updated to ${res.currency}`);
+          if (res.sub_unit_drift_warning && !requantize) {
+            toast(`Currency updated to ${res.currency}, but existing amounts retain sub-unit remainders.`, true);
+          } else {
+            toast(`Currency updated to ${res.currency}${requantize ? " (amounts re-quantized)" : ""}`);
+          }
           await loadSettingsTab();
         })
       );
@@ -2788,6 +3058,7 @@
     document.getElementById("setting-auto-post").addEventListener("change", (e) => {
       const target = e.target;
       const checked = target.checked;
+      target.disabled = true;
       runSafe(async () => {
         try {
           await api("/api/settings", {
@@ -2798,6 +3069,8 @@
         } catch (err) {
           target.checked = !checked;
           throw err;
+        } finally {
+          target.disabled = false;
         }
       });
     });
@@ -2830,28 +3103,14 @@
 
     const loadDemoBtn = document.getElementById("load-demo-btn");
     if (loadDemoBtn) {
-      loadDemoBtn.addEventListener("click", () =>
-        runSafe(async () => {
-          const ok = await openConfirmModal(
-            "Load Sample Demo Data",
-            "This will add sample accounts, recurring bills, transactions, goals, and a debt into an empty ledger. Continue?",
-            "Load Demo Data"
-          );
-          if (!ok) return;
-          await withSubmitting(loadDemoBtn, async () => {
-            await api("/api/demo/seed", { method: "POST", body: JSON.stringify({}) });
-            toast("Sample demo data loaded");
-            await loadInitialData();
-          });
-        })
-      );
+      loadDemoBtn.addEventListener("click", () => handleLoadDemoClick(loadDemoBtn));
     }
 
     document.getElementById("export-csv-btn").addEventListener("click", () => {
-      const scope = document.getElementById("filter-month-scope").value;
-      const q = scope === "current" ? `?month=${encodeURIComponent(state.month)}` : "";
+      const { scope, params } = buildTransactionFilterParams();
+      const qs = params.toString();
       const fname = scope === "current" ? `transactions-${state.month}.csv` : "transactions.csv";
-      runSafe(() => downloadExport(`/api/export/csv${q}`, fname));
+      runSafe(() => downloadExport(`/api/export/csv${qs ? `?${qs}` : ""}`, fname));
     });
     document.getElementById("export-all-csv-btn").addEventListener("click", () => {
       runSafe(() => downloadExport("/api/export/csv", "transactions.csv"));
@@ -2864,19 +3123,21 @@
     });
     document.getElementById("print-report-btn").addEventListener("click", () => window.print());
 
-    const fileBtn = document.querySelector(".file-btn");
-    if (fileBtn) {
-      fileBtn.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          document.getElementById("import-json-input").click();
-        }
+    const importJsonBtn = document.getElementById("import-json-btn");
+    if (importJsonBtn) {
+      importJsonBtn.addEventListener("click", () => {
+        document.getElementById("import-json-input").click();
       });
     }
 
     document.getElementById("import-json-input").addEventListener("change", async (e) => {
       const file = e.target.files[0];
       if (!file) return;
+      if (file.size > 5 * 1024 * 1024) {
+        toast("Backup file exceeds the 5 MB maximum size limit.", true);
+        e.target.value = "";
+        return;
+      }
       const ok = await openConfirmModal(
         "Restore JSON Backup",
         "Restoring a JSON backup will replace your current accounts, transactions, budgets, and goals. Continue?",

@@ -25,7 +25,20 @@
     if (abs >= 999_500) return `${(v / 1_000_000).toFixed(1)}M`;
     if (abs >= 10_000) return `${Math.round(v / 1_000)}k`;
     if (abs >= 1_000) return `${(v / 1_000).toFixed(1)}k`;
+    if (abs > 0 && abs < 10 && !Number.isInteger(v)) {
+      return String(Number(v.toFixed(2)));
+    }
     return String(Math.round(v));
+  }
+
+  function niceChartStep(span, decimals) {
+    if (span <= 0) return decimals === 0 ? 1 : 0.25;
+    const rawStep = span / 4;
+    const mag = Math.pow(10, Math.floor(Math.log10(rawStep)));
+    const norm = rawStep / mag;
+    const mult = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10;
+    const step = mult * mag;
+    return decimals === 0 ? Math.max(1, Math.ceil(step)) : step;
   }
 
   function escHtml(str) {
@@ -55,12 +68,14 @@
     const curr = normCurrency(currency);
     const width = 520;
     const height = 220;
-    const maxVal = Math.max(
-      curr.decimals === 0 ? 10000 : 100,
-      ...trends.map((t) => Math.max(safeNum(t.income), safeNum(t.expense)))
-    );
-    const stepBase = curr.decimals === 0 ? 5000 : 50;
-    const niceMax = Math.ceil(maxVal / stepBase) * stepBase;
+    const rawMax = Math.max(0, ...trends.map((t) => Math.max(safeNum(t.income), safeNum(t.expense))));
+    let niceMax;
+    if (rawMax <= 0) {
+      niceMax = curr.decimals === 0 ? 10000 : 100;
+    } else {
+      const step = niceChartStep(rawMax, curr.decimals);
+      niceMax = Math.max(step * 4, Math.ceil(rawMax / step) * step);
+    }
     const maxTickLen = Math.max(...[0, 1, 2, 3, 4].map((i) => fmtAxisTick((niceMax / 4) * i).length));
     const padL = maxTickLen > 6 ? 64 : 52;
     const padR = 14;
@@ -83,6 +98,7 @@
 
     const slotW = plotW / trends.length;
     const barW = Math.min(20, slotW * 0.28);
+    const labelStep = trends.length > 12 ? Math.ceil(trends.length / 12) : 1;
     let barsSvg = "";
 
     trends.forEach((t, idx) => {
@@ -106,13 +122,16 @@
             <title>${escHtml(t.label)} Expenses: ${fmtMoney(expVal, curr.decimals)} ${escHtml(curr.code)}</title>
           </rect>`
         : "";
+      const xLabel = idx % labelStep === 0
+        ? `<text x="${cx.toFixed(1)}" y="${height - 10}" text-anchor="middle"
+                fill="#000000" font-size="10">${escHtml(monthLbl)}</text>`
+        : "";
 
       barsSvg += `
         <g>
           ${incRect}
           ${expRect}
-          <text x="${cx.toFixed(1)}" y="${height - 10}" text-anchor="middle"
-                fill="#000000" font-size="10">${escHtml(monthLbl)}</text>
+          ${xLabel}
         </g>
       `;
     });
@@ -188,7 +207,8 @@
       })
       .join("");
 
-    const totalText = fmtMoney(total, curr.decimals);
+    const rawTotalText = fmtMoney(total, curr.decimals);
+    const totalText = rawTotalText.length > 15 ? fmtAxisTick(total) : rawTotalText;
     const totalFontSize = totalText.length > 10
       ? Math.max(7.5, Number((125 / totalText.length).toFixed(1)))
       : 12.5;
@@ -199,7 +219,9 @@
           <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#DFDFDF" stroke-width="${strokeW}" />
           ${arcs}
           <circle cx="${cx}" cy="${cy}" r="${r - strokeW / 2}" fill="#FFFFFF" stroke="#808080" stroke-width="1" />
-          <text x="${cx}" y="${cy - 3}" text-anchor="middle" fill="#000000" font-family="Courier New, monospace" font-size="${totalFontSize}" font-weight="700">${escHtml(totalText)}</text>
+          <text x="${cx}" y="${cy - 3}" text-anchor="middle" fill="#000000" font-family="Courier New, monospace" font-size="${totalFontSize}" font-weight="700">
+            <title>${escHtml(rawTotalText)} ${escHtml(curr.code)}</title>${escHtml(totalText)}
+          </text>
           <text x="${cx}" y="${cy + 13}" text-anchor="middle" fill="#4A4A4A" font-size="9" font-weight="700">${escHtml(curr.code)} SPENT</text>
         </svg>
         <div class="donut-legend">${legendRows}</div>
@@ -214,13 +236,28 @@
       return;
     }
 
+    const hasActivity = trends.some(
+      (t) => safeNum(t.income) !== 0 || safeNum(t.expense) !== 0 || safeNum(t.net) !== 0
+    );
+    if (!hasActivity) {
+      container.innerHTML = '<p class="muted sm">No cashflow activity recorded yet.</p>';
+      return;
+    }
+
     const curr = normCurrency(currency);
     const width = 520;
     const height = 220;
     const vals = trends.map((t) => safeNum(t.net));
-    const minVal = Math.min(0, ...vals);
-    const maxVal = Math.max(curr.decimals === 0 ? 10000 : 100, ...vals);
-    const span = Math.max(1, maxVal - minVal);
+    const rawMin = Math.min(0, ...vals);
+    const rawMax = Math.max(0, ...vals);
+    const maxAbs = Math.max(rawMax, Math.abs(rawMin));
+    const step = niceChartStep(maxAbs, curr.decimals);
+    let minVal = rawMin < 0 ? -Math.ceil(Math.abs(rawMin) / step) * step : 0;
+    let maxVal = rawMax > 0 ? Math.ceil(rawMax / step) * step : 0;
+    if (maxVal === 0 && minVal === 0) {
+      maxVal = curr.decimals === 0 ? 100 : 10;
+    }
+    const span = Math.max(1e-6, maxVal - minVal);
     const maxTickLen = Math.max(fmtAxisTick(maxVal).length, fmtAxisTick(minVal).length);
     const padL = maxTickLen > 6 ? 64 : 54;
     const padR = 16;
@@ -237,16 +274,20 @@
     const pathD = points.map((p, i) => `${i === 0 ? "M" : "L"} ${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join(" ");
     const areaD = `${pathD} L ${points[points.length - 1][0].toFixed(1)} ${zeroY.toFixed(1)} L ${points[0][0].toFixed(1)} ${zeroY.toFixed(1)} Z`;
 
+    const labelStep = trends.length > 12 ? Math.ceil(trends.length / 12) : 1;
     const dots = points
       .map(
-        ([x, y, t]) => {
+        ([x, y, t], idx) => {
           const netVal = safeNum(t.net);
+          const xLabel = idx % labelStep === 0
+            ? `<text x="${x.toFixed(1)}" y="${height - 10}" text-anchor="middle" fill="#000000" font-size="10">${escHtml(String(t.label || "").split(" ")[0])}</text>`
+            : "";
           return `
         <rect x="${(x - 3.5).toFixed(1)}" y="${(y - 3.5).toFixed(1)}" width="7" height="7"
               fill="${netVal >= 0 ? "#008000" : "#C00000"}" stroke="#FFFFFF" stroke-width="1.5">
           <title>${escHtml(t.label)} Net: ${fmtMoney(netVal, curr.decimals)} ${escHtml(curr.code)}</title>
         </rect>
-        <text x="${x.toFixed(1)}" y="${height - 10}" text-anchor="middle" fill="#000000" font-size="10">${escHtml(String(t.label || "").split(" ")[0])}</text>
+        ${xLabel}
       `;
         }
       )

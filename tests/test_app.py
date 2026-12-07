@@ -7,6 +7,7 @@ import http.cookiejar
 import json
 import os
 import socket
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -41,12 +42,14 @@ class BaseFinanceTestCase(unittest.TestCase):
                 "QUIET_LOGS",
                 "TRUST_PROXY",
                 "TRUSTED_PROXIES",
+                "ALLOWED_HOSTS",
             )
         }
         os.environ.pop("APP_PASSWORD", None)
         os.environ.pop("ADMIN_USERNAME", None)
         os.environ.pop("TRUST_PROXY", None)
         os.environ.pop("TRUSTED_PROXIES", None)
+        os.environ.pop("ALLOWED_HOSTS", None)
         os.environ["ALLOW_REGISTRATION"] = "1"
         os.environ["MAX_USERS"] = "100"
         os.environ["DEFAULT_CURRENCY"] = "USD"
@@ -696,11 +699,11 @@ class QARegressionTests(BaseFinanceTestCase):
             headers={"X-Forwarded-For": "1.1.1.1, 203.0.113.50"},
         )
         self.assertEqual(st_429, 429)
-        # Different rightmost IP still allowed
+        # Different rightmost IP still allowed (distinct username avoids per-user throttling)
         st_other, _, _, _ = self._req(
             "POST",
             "/api/auth/login",
-            {"username": "admin", "password": "wrong"},
+            {"username": "other_user", "password": "wrong"},
             headers={"X-Forwarded-For": "203.0.113.50, 203.0.113.51"},
         )
         self.assertEqual(st_other, 401)
@@ -1397,10 +1400,11 @@ class QARegressionTests(BaseFinanceTestCase):
             )[0],
             201,
         )
-        self.assertEqual(
-            self.request_json("POST", f"/api/accounts/{acc_id}/reconcile", {"target_balance": "9000000000000.00"})[0],
-            400,
+        st_rec_ovf, rec_ovf = self.request_json(
+            "POST", f"/api/accounts/{acc_id}/reconcile", {"balance": "9000000000000.00"}
         )
+        self.assertEqual(st_rec_ovf, 400)
+        self.assertIn("maximum supported value", rec_ovf["error"].lower())
 
         # 4. Atomic PUT /api/settings does not partially commit on error
         _, before_settings = self.request_json("GET", "/api/settings")
@@ -1418,6 +1422,583 @@ class QARegressionTests(BaseFinanceTestCase):
             empty_db.touch()
             users.init_users(str(empty_db))
             self.assertTrue(users.get_session_secret(str(empty_db)))
+
+    def test_22_qa001_login_ip_refund_and_per_username_throttling(self) -> None:
+        self.setup_admin("admin", "AdminPass123")
+        st_reg, _, _, _ = self._req(
+            "POST",
+            "/api/auth/register",
+            {"username": "usera", "password": "UserAPass123"},
+        )
+        self.assertEqual(st_reg, 201)
+        self.server.rate_buckets.clear()
+
+        # 9 failed logins on admin from same IP
+        for _ in range(9):
+            st, _, _, _ = self._req("POST", "/api/auth/login", {"username": "admin", "password": "wrong"})
+            self.assertEqual(st, 401)
+
+        # 1 valid login on userA from same IP -> succeeds and refunds its IP slot
+        st_ok, _, _, _ = self._req("POST", "/api/auth/login", {"username": "usera", "password": "UserAPass123"})
+        self.assertEqual(st_ok, 200)
+
+        # 1st more failed login on admin (10th IP slot) -> 401; 2nd more -> hits 429
+        self.assertEqual(
+            self._req("POST", "/api/auth/login", {"username": "admin", "password": "wrong"})[0],
+            401,
+        )
+        self.assertEqual(
+            self._req("POST", "/api/auth/login", {"username": "admin", "password": "wrong"})[0],
+            429,
+        )
+
+        # Per-username throttling across distinct IPs
+        self.server.rate_buckets.clear()
+        os.environ["TRUST_PROXY"] = "1"
+        for i in range(10):
+            st, _, _, _ = self._req(
+                "POST",
+                "/api/auth/login",
+                {"username": "admin", "password": "wrong"},
+                headers={"X-Forwarded-For": f"198.51.100.{i + 1}"},
+            )
+            self.assertEqual(st, 401)
+
+        # 11th attempt on admin from a fresh IP -> 429 even with valid password
+        st_user_lim, _, _, _ = self._req(
+            "POST",
+            "/api/auth/login",
+            {"username": "admin", "password": "AdminPass123"},
+            headers={"X-Forwarded-For": "198.51.100.99"},
+        )
+        self.assertEqual(st_user_lim, 429)
+
+        # Different user from another IP is unaffected
+        st_usera, _, _, _ = self._req(
+            "POST",
+            "/api/auth/login",
+            {"username": "usera", "password": "UserAPass123"},
+            headers={"X-Forwarded-For": "198.51.100.100"},
+        )
+        self.assertEqual(st_usera, 200)
+
+    def test_23_qa002_qa003_number_parsing_and_int64_id_validation(self) -> None:
+        # QA-002 unit checks
+        with self.assertRaises(ValueError):
+            db.amount_to_units("10,50", decimals=2)
+        with self.assertRaises(ValueError):
+            db.amount_to_units("1,2,3", decimals=2)
+        self.assertEqual(db.amount_to_units("1,250.50", decimals=2), 1_250_500)
+
+        self.setup_admin("admin", "AdminPass123")
+        udb = self.user_db("admin")
+        bank = next(a for a in db.list_accounts(db_path=udb) if a["name"] == "Bank Account")
+
+        # QA-002 HTTP checks
+        for bad_amt in ("10,50", "1,2,3"):
+            st_bad, _ = self.request_json(
+                "POST",
+                "/api/transactions",
+                {"tx_type": "expense", "amount": bad_amt, "tx_date": "2026-12-01", "account_id": bank["id"]},
+            )
+            self.assertEqual(st_bad, 400)
+        st_good, good_tx = self.request_json(
+            "POST",
+            "/api/transactions",
+            {"tx_type": "expense", "amount": "1,250.50", "tx_date": "2026-12-01", "account_id": bank["id"]},
+        )
+        self.assertEqual(st_good, 201)
+        self.assertEqual(good_tx["amount_units"], 1_250_500)
+
+        # QA-003 >= 2^63 IDs in path/query/rule return 400 (not 500)
+        overflow_id = str(1 << 63)
+        for method, path, body in (
+            ("POST", f"/api/accounts/{overflow_id}/reconcile", {"balance": "10.00"}),
+            ("POST", f"/api/goals/{overflow_id}/contribute", {"amount": "10.00"}),
+            ("POST", f"/api/debts/{overflow_id}/pay", {"amount": "10.00"}),
+            ("PUT", f"/api/transactions/{overflow_id}", {"description": "x"}),
+            ("DELETE", f"/api/transactions/{overflow_id}", None),
+            ("DELETE", f"/api/rules/{overflow_id}", None),
+            ("GET", f"/api/transactions?category_id={overflow_id}", None),
+            ("GET", f"/api/export/csv?account_id={overflow_id}", None),
+            ("POST", "/api/rules", {"keyword": "ovfkw", "category_id": 1 << 63}),
+        ):
+            st, _ = self.request_json(method, path, body)
+            self.assertEqual(st, 400, f"{method} {path} returned {st}")
+
+        # Float category_id in /api/rules rejected with 400
+        self.assertEqual(
+            self.request_json("POST", "/api/rules", {"keyword": "floatkw", "category_id": 1.5})[0],
+            400,
+        )
+
+        # Non-numeric query ID returns clean 400 without raw int() traceback text
+        st_q, err_q = self.request_json("GET", "/api/transactions?category_id=abc")
+        self.assertEqual(st_q, 400)
+        self.assertIn("invalid category_id", err_q["error"].lower())
+        self.assertNotIn("invalid literal", err_q["error"].lower())
+
+    def test_24_qa005_qa006_qa007_qa008_proxy_host_content_type_reg_bootstrap(self) -> None:
+        # QA-008: APP_PASSWORD whitespace-only rejected; leading/trailing spaces preserved on bootstrap
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_db = str(Path(tmp) / "ws_boot.db")
+            os.environ["ADMIN_USERNAME"] = "bootadmin"
+            os.environ["APP_PASSWORD"] = "        "
+            with self.assertRaises(ValueError):
+                users.init_users(base_db_path=ws_db)
+
+            os.environ["APP_PASSWORD"] = "  boot pass  "
+            users.init_users(base_db_path=ws_db)
+            u = users.get_user("bootadmin", base_db_path=ws_db)
+            self.assertIsNotNone(u)
+            self.assertFalse(auth.verify_password("boot pass", u["password_hash"]))
+            self.assertTrue(auth.verify_password("  boot pass  ", u["password_hash"]))
+
+        os.environ.pop("APP_PASSWORD", None)
+        os.environ.pop("ADMIN_USERNAME", None)
+
+        # QA-007: Default ALLOW_REGISTRATION when unset is 0
+        os.environ.pop("ALLOW_REGISTRATION", None)
+        st_stat, stat_body, _, _ = self._req("GET", "/api/auth/status")
+        self.assertEqual(st_stat, 200)
+        self.assertFalse(stat_body["allow_registration"])
+
+        st_s, _, admin_cookie_hdr, _ = self._req(
+            "POST",
+            "/api/auth/setup",
+            {"username": "admin", "password": "AdminPass123"},
+        )
+        self.assertEqual(st_s, 201)
+        admin_cookie = admin_cookie_hdr.split(";", 1)[0]
+
+        # Unauthenticated registration blocked under default ALLOW_REGISTRATION=0
+        self.assertEqual(
+            self._req("POST", "/api/auth/register", {"username": "anon_reg", "password": "Password123"})[0],
+            403,
+        )
+
+        # Authenticated admin calling /api/auth/register under ALLOW_REGISTRATION=0 does NOT get Set-Cookie
+        st_adm_reg, adm_reg_body, adm_reg_cookie, _ = self._req(
+            "POST",
+            "/api/auth/register",
+            {"username": "managed_u", "password": "Password123"},
+            cookie=admin_cookie,
+        )
+        self.assertEqual(st_adm_reg, 201)
+        self.assertFalse(adm_reg_body["authenticated"])
+        self.assertIsNone(adm_reg_cookie)
+
+        # QA-005: TRUSTED_PROXIES narrows trusted proxy CIDRs + multi-hop XFF walking
+        self.server.rate_buckets.clear()
+        os.environ["TRUST_PROXY"] = "1"
+        os.environ["TRUSTED_PROXIES"] = "127.0.0.1/32, 10.10.0.0/16"
+        for i in range(10):
+            # Walk right-to-left skipping trusted 10.10.x.x -> client IP is 198.51.100.77
+            st_p, _, _, _ = self._req(
+                "POST",
+                "/api/auth/login",
+                {"username": f"probe_{i}", "password": "wrong"},
+                headers={"X-Forwarded-For": f"198.51.100.77, 10.10.0.{i + 1}"},
+            )
+            self.assertEqual(st_p, 401)
+        self.assertEqual(
+            self._req(
+                "POST",
+                "/api/auth/login",
+                {"username": "probe_extra", "password": "wrong"},
+                headers={"X-Forwarded-For": "198.51.100.77, 10.10.9.9"},
+            )[0],
+            429,
+        )
+
+        # Narrowing TRUSTED_PROXIES to exclude 127.0.0.1 ignores XFF from local peer
+        self.server.rate_buckets.clear()
+        os.environ["TRUSTED_PROXIES"] = "10.10.0.0/16"
+        for i in range(10):
+            self.assertEqual(
+                self._req(
+                    "POST",
+                    "/api/auth/login",
+                    {"username": f"local_{i}", "password": "wrong"},
+                    headers={"X-Forwarded-For": f"198.51.100.{i + 1}"},
+                )[0],
+                401,
+            )
+        self.assertEqual(
+            self._req(
+                "POST",
+                "/api/auth/login",
+                {"username": "local_extra", "password": "wrong"},
+                headers={"X-Forwarded-For": "198.51.100.250"},
+            )[0],
+            429,
+        )
+        os.environ["TRUST_PROXY"] = "0"
+        os.environ.pop("TRUSTED_PROXIES", None)
+
+        # QA-006: ALLOWED_HOSTS rejects mismatched Host with 403 and allows configured Host
+        self.assertEqual(
+            self._req("GET", "/api/health", headers={"Host": "evil.example"})[0],
+            403,
+        )
+        os.environ["ALLOWED_HOSTS"] = "finance.example.com"
+        self.assertEqual(
+            self._req("GET", "/api/health", headers={"Host": "evil.example"})[0],
+            403,
+        )
+        self.assertEqual(
+            self._req("GET", "/api/health", headers={"Host": "finance.example.com:8085"})[0],
+            200,
+        )
+        os.environ.pop("ALLOWED_HOSTS", None)
+
+        # QA-006: non-empty body without Content-Type returns 400
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request(
+            "POST",
+            "/api/goals",
+            body=b'{"name":"NoCT","target":"10"}',
+            headers={"Cookie": admin_cookie},
+        )
+        resp_no_ct = conn.getresponse()
+        raw_no_ct = json.loads(resp_no_ct.read().decode("utf-8"))
+        conn.close()
+        self.assertEqual(resp_no_ct.status, 400)
+        self.assertIn("content-type", raw_no_ct["error"].lower())
+
+    def test_25_qa009_qa010_qa011_tx_date_recurring_detach_and_currency_requantize(self) -> None:
+        self.setup_admin("admin", "AdminPass123", currency="JOD")
+        udb = self.user_db("admin")
+        bank = next(a for a in db.list_accounts(db_path=udb) if a["name"] == "Bank Account")
+        bills = next(c for c in db.list_categories("expense", db_path=udb) if c["name"] == "Bills and subscriptions")
+
+        # QA-009: update_transaction rejects null/empty/whitespace tx_date
+        st_tx, tx = self.request_json(
+            "POST",
+            "/api/transactions",
+            {"tx_type": "expense", "amount": "10.555", "tx_date": "2026-11-05", "category_id": bills["id"], "account_id": bank["id"], "description": "Sub-unit test"},
+        )
+        self.assertEqual(st_tx, 201)
+        for bad_date in (None, "", "   "):
+            st_d, err_d = self.request_json("PUT", f"/api/transactions/{tx['id']}", {"tx_date": bad_date})
+            self.assertEqual(st_d, 400)
+            self.assertIn("date", err_d["error"].lower())
+
+        # QA-010: changing tx_type on a recurring-linked tx detaches recurring_id and recalculates last_applied_month
+        st_rec, rec = self.request_json(
+            "POST",
+            "/api/recurring",
+            {"name": "Fiber", "tx_type": "expense", "amount": "5.555", "category_id": bills["id"], "account_id": bank["id"], "start_date": "2026-10-01", "day_of_month": 5},
+        )
+        self.assertEqual(st_rec, 201)
+        self.assertEqual(self.request_json("POST", "/api/recurring/apply", {"month": "2026-11"})[0], 200)
+        _, dec_app = self.request_json("POST", "/api/recurring/apply", {"month": "2026-12"})
+        dec_tx_id = dec_app["applied"][0]["id"]
+
+        _, rec_before = self.request_json("GET", "/api/recurring")
+        self.assertEqual(next(r for r in rec_before["recurring"] if r["id"] == rec["id"])["last_applied_month"], "2026-12")
+
+        st_flip, flipped_tx = self.request_json(
+            "PUT",
+            f"/api/transactions/{dec_tx_id}",
+            {"tx_type": "income"},
+        )
+        self.assertEqual(st_flip, 200)
+        self.assertIsNone(flipped_tx["recurring_id"])
+
+        _, rec_after = self.request_json("GET", "/api/recurring")
+        self.assertEqual(next(r for r in rec_after["recurring"] if r["id"] == rec["id"])["last_applied_month"], "2026-11")
+
+        # QA-011: Currency switch sub_unit_drift_warning and requantize=True scaling across tables
+        self.assertEqual(self.request_json("PUT", "/api/settings", {"planned_monthly_income": "200.555"})[0], 200)
+        self.assertEqual(self.request_json("PUT", "/api/budgets", {"month": "default", "entries": [{"category_id": bills["id"], "limit": "25.555"}]})[0], 200)
+        st_g, g = self.request_json("POST", "/api/goals", {"name": "G", "target": "100.555", "current": "10.555", "monthly_contribution": "5.555"})
+        self.assertEqual(st_g, 201)
+        st_d, d = self.request_json("POST", "/api/debts", {"name": "D", "total": "50.555", "remaining": "20.555", "monthly_payment": "5.555"})
+        self.assertEqual(st_d, 201)
+
+        # Switch JOD -> USD without requantize -> drift warning True & units preserved
+        st_sw1, sw1 = self.request_json("PUT", "/api/settings", {"currency": "USD"})
+        self.assertEqual(st_sw1, 200)
+        self.assertTrue(sw1["sub_unit_drift_warning"])
+        tx_after_sw1 = next(t for t in self.request_json("GET", "/api/transactions")[1]["transactions"] if t["id"] == tx["id"])
+        self.assertEqual(tx_after_sw1["amount_units"], 10_555)
+
+        # Switch back to JOD then to USD with requantize=True -> rounds to 2-decimal (10-unit) boundaries
+        self.assertEqual(self.request_json("PUT", "/api/settings", {"currency": "JOD"})[0], 200)
+        st_sw2, sw2 = self.request_json("PUT", "/api/settings", {"currency": "USD", "requantize": True})
+        self.assertEqual(st_sw2, 200)
+        self.assertFalse(sw2["sub_unit_drift_warning"])
+        self.assertEqual(sw2["planned_monthly_income_units"], 200_560)
+
+        tx_after_req = next(t for t in self.request_json("GET", "/api/transactions")[1]["transactions"] if t["id"] == tx["id"])
+        self.assertEqual(tx_after_req["amount_units"], 10_560)
+        g_after_req = next(item for item in self.request_json("GET", "/api/goals")[1]["goals"] if item["id"] == g["id"])
+        self.assertEqual(g_after_req["target_units"], 100_560)
+        d_after_req = next(item for item in self.request_json("GET", "/api/debts")[1]["debts"] if item["id"] == d["id"])
+        self.assertEqual(d_after_req["total_units"], 50_560)
+        r_after_req = next(item for item in self.request_json("GET", "/api/recurring")[1]["recurring"] if item["id"] == rec["id"])
+        self.assertEqual(r_after_req["amount_units"], 5_560)
+
+        # Switching JOD -> USD when no sub-unit remainders exist gives sub_unit_drift_warning=False
+        self.assertEqual(self.request_json("PUT", "/api/settings", {"currency": "JOD"})[0], 200)
+        st_sw3, sw3 = self.request_json("PUT", "/api/settings", {"currency": "USD"})
+        self.assertEqual(st_sw3, 200)
+        self.assertFalse(sw3["sub_unit_drift_warning"])
+
+    def test_26_qa012_qa014_qa015_import_migrations_and_archived_accounts(self) -> None:
+        self.setup_admin("admin", "AdminPass123")
+        udb = self.user_db("admin")
+        _, backup = self.request_json("GET", "/api/export/json")
+
+        # QA-012: 0 active accounts rejected
+        no_active = json.loads(json.dumps(backup))
+        for a in no_active["accounts"]:
+            a["is_active"] = 0
+        self.assertEqual(self.request_json("POST", "/api/import/json", no_active)[0], 400)
+
+        # QA-012: 0-remaining active debt rejected
+        zero_rem_active = json.loads(json.dumps(backup))
+        zero_rem_active["debts"] = [
+            {"id": 1, "name": "BadDebt", "total_units": 10_000, "remaining_units": 0, "monthly_payment_units": 1_000, "status": "active"}
+        ]
+        self.assertEqual(self.request_json("POST", "/api/import/json", zero_rem_active)[0], 400)
+
+        # QA-012: transfer with recurring_id rejected
+        acc1, acc2 = backup["accounts"][0]["id"], backup["accounts"][1]["id"]
+        exp_cat = next(c["id"] for c in backup["categories"] if c["kind"] == "expense")
+        xfer_rec = json.loads(json.dumps(backup))
+        xfer_rec["recurring_items"] = [
+            {"id": 1, "name": "R", "tx_type": "expense", "amount_units": 1_000, "category_id": exp_cat, "account_id": acc1, "day_of_month": 1}
+        ]
+        xfer_rec["transactions"] = [
+            {"id": 1, "tx_type": "transfer", "amount_units": 1_000, "tx_date": "2026-12-01", "category_id": None, "account_id": acc1, "to_account_id": acc2, "recurring_id": 1}
+        ]
+        self.assertEqual(self.request_json("POST", "/api/import/json", xfer_rec)[0], 400)
+
+        # QA-012: import_json recomputes recurring_items.last_applied_month
+        recomp = json.loads(json.dumps(backup))
+        recomp["recurring_items"] = [
+            {"id": 1, "name": "R", "tx_type": "expense", "amount_units": 1_000, "category_id": exp_cat, "account_id": acc1, "day_of_month": 1, "last_applied_month": "2020-01"}
+        ]
+        recomp["transactions"] = [
+            {"id": 1, "tx_type": "expense", "amount_units": 1_000, "tx_date": "2026-11-01", "category_id": exp_cat, "account_id": acc1, "to_account_id": None, "recurring_id": 1}
+        ]
+        self.assertEqual(self.request_json("POST", "/api/import/json", recomp)[0], 200)
+        _, rec_after_imp = self.request_json("GET", "/api/recurring")
+        self.assertEqual(rec_after_imp["recurring"][0]["last_applied_month"], "2026-11")
+
+        # QA-014: legacy v1 DB migration (PRAGMA user_version=2, indexes created, debts.interest_rate dropped)
+        with tempfile.TemporaryDirectory() as tmp:
+            v1_db = str(Path(tmp) / "legacy_v1.db")
+            conn = sqlite3.connect(v1_db)
+            conn.executescript(
+                """
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                INSERT INTO settings VALUES ('currency', 'USD'), ('planned_monthly_income_fils', '100000');
+                CREATE TABLE accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, type TEXT NOT NULL, initial_balance_fils INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT '');
+                INSERT INTO accounts (name, type, initial_balance_fils, is_active) VALUES ('Bank', 'bank', 50000, 1);
+                CREATE TABLE categories (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, color TEXT NOT NULL DEFAULT '#10b981', icon TEXT NOT NULL DEFAULT '•', sort_order INTEGER NOT NULL DEFAULT 0);
+                INSERT INTO categories (name, kind) VALUES ('Food', 'expense');
+                CREATE TABLE recurring_items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, tx_type TEXT NOT NULL, amount_fils INTEGER NOT NULL, category_id INTEGER, account_id INTEGER NOT NULL, day_of_month INTEGER NOT NULL DEFAULT 1, is_active INTEGER NOT NULL DEFAULT 1, last_applied_month TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '');
+                CREATE TABLE transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, tx_type TEXT NOT NULL, amount_fils INTEGER NOT NULL, tx_date TEXT NOT NULL, category_id INTEGER, account_id INTEGER NOT NULL, to_account_id INTEGER, description TEXT NOT NULL DEFAULT '', recurring_id INTEGER, created_at TEXT NOT NULL DEFAULT '');
+                CREATE TABLE budgets (id INTEGER PRIMARY KEY AUTOINCREMENT, month TEXT NOT NULL, category_id INTEGER NOT NULL, limit_fils INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE goals (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, category TEXT NOT NULL DEFAULT 'Savings', target_fils INTEGER NOT NULL, current_fils INTEGER NOT NULL DEFAULT 0, monthly_contribution_fils INTEGER NOT NULL DEFAULT 0, deadline TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT '');
+                CREATE TABLE debts (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, total_fils INTEGER NOT NULL, remaining_fils INTEGER NOT NULL, monthly_payment_fils INTEGER NOT NULL DEFAULT 0, interest_rate REAL NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active', notes TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT '');
+                CREATE TABLE category_rules (id INTEGER PRIMARY KEY AUTOINCREMENT, keyword TEXT NOT NULL UNIQUE, category_id INTEGER NOT NULL);
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            db.ensure_schema_migrated(v1_db)
+            db.ensure_schema_migrated(v1_db)  # Cached fast path
+
+            check = sqlite3.connect(v1_db)
+            self.assertEqual(check.execute("PRAGMA user_version").fetchone()[0], db.SCHEMA_VERSION)
+            idxs = {r[0] for r in check.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
+            self.assertIn("idx_tx_date_type", idxs)
+            self.assertIn("idx_recurring_account_active", idxs)
+            debt_cols = {r[1] for r in check.execute("PRAGMA table_info(debts)").fetchall()}
+            self.assertNotIn("interest_rate", debt_cols)
+            self.assertIn("total_units", debt_cols)
+            rec_cols = {r[1] for r in check.execute("PRAGMA table_info(recurring_items)").fetchall()}
+            self.assertIn("start_date", rec_cols)
+            inc_val = check.execute("SELECT value FROM settings WHERE key = 'planned_monthly_income_units'").fetchone()
+            self.assertEqual(inc_val[0], "100000")
+            check.close()
+
+        # QA-015: archived accounts rejected for new tx/recurring and skipped in apply_due_recurring
+        cash = next(a for a in db.list_accounts(db_path=udb) if a["name"] != "Bank Account")
+        st_rec, arch_rec = self.request_json(
+            "POST",
+            "/api/recurring",
+            {"name": "ArchRec", "tx_type": "expense", "amount": "15.00", "category_id": exp_cat, "account_id": cash["id"], "day_of_month": 1},
+        )
+        self.assertEqual(st_rec, 201)
+        self.assertEqual(self.request_json("PUT", f"/api/accounts/{cash['id']}", {"is_active": False})[0], 200)
+
+        self.assertEqual(
+            self.request_json("POST", "/api/transactions", {"tx_type": "expense", "amount": "5.00", "tx_date": "2026-12-05", "account_id": cash["id"]})[0],
+            400,
+        )
+        self.assertEqual(
+            self.request_json("POST", "/api/recurring", {"name": "BlockedRec", "tx_type": "expense", "amount": "5.00", "account_id": cash["id"], "day_of_month": 1})[0],
+            400,
+        )
+        self.assertEqual(
+            self.request_json("PUT", f"/api/recurring/{arch_rec['id']}", {"amount": "20.00"})[0],
+            400,
+        )
+
+        st_app, app_res = self.request_json("POST", "/api/recurring/apply", {"month": "2027-03"})
+        self.assertEqual(st_app, 200)
+        self.assertFalse(any(a["recurring_id"] == arch_rec["id"] for a in app_res["applied"]))
+        _, dash_mar = self.request_json("GET", "/api/dashboard?month=2027-03")
+        self.assertEqual(dash_mar["due_recurring_count"], 0)
+
+    def test_27_qa021_qa025_qa026_qa027_qa029_qa039_qa042_and_secondary_crud(self) -> None:
+        # QA-025: empty pf_session= does not shadow subsequent valid token
+        self.assertEqual(auth.extract_session_cookie("pf_session=; pf_session=valid_tok_123"), "valid_tok_123")
+
+        # QA-042 / QA-030: load_demo=True on setup
+        st_s, _, admin_cookie_hdr, setup_hdrs = self._req(
+            "POST",
+            "/api/auth/setup",
+            {"username": "admin", "password": "AdminPass123", "load_demo": True},
+        )
+        self.assertEqual(st_s, 201)
+        admin_cookie = admin_cookie_hdr.split(";", 1)[0]
+        # QA-039: CSP includes object-src 'none'
+        self.assertIn("object-src 'none'", setup_hdrs.get("Content-Security-Policy", ""))
+
+        # Live request with empty pf_session= shadowing test
+        st_shadow, _, _, _ = self._req("GET", "/api/dashboard", cookie=f"pf_session=; {admin_cookie}")
+        self.assertEqual(st_shadow, 200)
+
+        # QA-039: public_user omits internal fields across API responses
+        sample_pub = users.public_user(users.get_user("admin", base_db_path=self.db_path))
+        for hidden in ("db_filename", "token_version", "password_hash"):
+            self.assertNotIn(hidden, sample_pub)
+        st_users, users_body, _, _ = self._req("GET", "/api/users", cookie=admin_cookie)
+        self.assertEqual(st_users, 200)
+        for u in users_body["users"]:
+            for hidden in ("db_filename", "token_version", "password_hash"):
+                self.assertNotIn(hidden, u)
+
+        # QA-021: filtered /api/export/csv
+        udb = self.user_db("admin")
+        accounts = db.list_accounts(db_path=udb)
+        bank = next(a for a in accounts if a["name"] == "Bank Account")
+        cash = next(a for a in accounts if a["name"] == "Cash")
+        food = next(c for c in db.list_categories("expense", db_path=udb) if c["name"] == "Food and groceries")
+        cur_m = db.current_month_str()
+        self.assertEqual(
+            self._req(
+                "POST",
+                "/api/transactions",
+                {"tx_type": "expense", "amount": "19.25", "tx_date": f"{cur_m}-09", "category_id": food["id"], "account_id": cash["id"], "description": "UniqueFilterMatchToken"},
+                cookie=admin_cookie,
+            )[0],
+            201,
+        )
+        st_csv, csv_filtered, _, _ = self._req(
+            "GET",
+            f"/api/export/csv?month={cur_m}&tx_type=expense&category_id={food['id']}&account_id={cash['id']}&q=UniqueFilterMatchToken",
+            cookie=admin_cookie,
+        )
+        self.assertEqual(st_csv, 200)
+        csv_lines = [ln for ln in csv_filtered.strip().splitlines() if ln]
+        self.assertEqual(len(csv_lines), 2)
+        self.assertIn("UniqueFilterMatchToken", csv_lines[1])
+
+        # QA-026: create_user rollback on db.init_db failure + validate_onboarding_payload
+        with self.assertRaises(ValueError):
+            db.validate_onboarding_payload({"bank_balance": "not-a-number"})
+        with mock.patch.object(db, "init_db", side_effect=RuntimeError("simulated init failure")):
+            with self.assertRaises(RuntimeError):
+                users.create_user("rollback_u", "Password123", base_db_path=self.db_path)
+        self.assertIsNone(users.get_user("rollback_u", base_db_path=self.db_path))
+        self.assertFalse((Path(self.db_path).parent / "users" / "rollback_u.db").exists())
+
+        # QA-027: 16 KB auth body cap returns 413; Transfer-Encoding: chunked returns 501; duplicate Content-Length returns 400
+        big_pw = "a" * 17_000
+        self.assertEqual(
+            self._req("POST", "/api/auth/login", {"username": "admin", "password": big_pw})[0],
+            413,
+        )
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(
+                f"POST /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n".encode("ascii")
+            )
+            te_resp = sock.recv(4096).decode("utf-8", errors="replace")
+        self.assertIn("501", te_resp.splitlines()[0])
+
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(
+                f"POST /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}".encode("ascii")
+            )
+            dup_cl_resp = sock.recv(4096).decode("utf-8", errors="replace")
+        self.assertIn("400", dup_cl_resp.splitlines()[0])
+
+        # QA-029: strict boolean parsing
+        self.assertEqual(self._req("PUT", "/api/settings", {"auto_post_recurring": "yes"}, cookie=admin_cookie)[0], 400)
+        self.assertEqual(self._req("PUT", f"/api/accounts/{bank['id']}", {"is_active": "maybe"}, cookie=admin_cookie)[0], 400)
+        self.assertEqual(self._req("PUT", "/api/settings", {"auto_post_recurring": "true"}, cookie=admin_cookie)[0], 200)
+
+        # Static path traversal returns 404
+        for trav in ("/../app.py", "/static/../db.py", "/%2e%2e/app.py"):
+            self.assertEqual(self._req("GET", trav)[0], 404)
+
+        # Secondary CRUD routes: rules, DELETE routes, POST /api/users, MAX_USERS=0, register load_demo=True
+        st_rules, rules_before, _, _ = self._req("GET", "/api/rules", cookie=admin_cookie)
+        self.assertEqual(st_rules, 200)
+        self.assertGreater(len(rules_before["rules"]), 0)
+
+        st_rule_c, rule_c, _, _ = self._req("POST", "/api/rules", {"keyword": "boba_tea", "category_id": food["id"]}, cookie=admin_cookie)
+        self.assertEqual(st_rule_c, 201)
+        self.assertEqual(self._req("DELETE", f"/api/rules/{rule_c['id']}", cookie=admin_cookie)[0], 200)
+
+        st_g, g_del, _, _ = self._req("POST", "/api/goals", {"name": "DelGoal", "target": "50.00"}, cookie=admin_cookie)
+        self.assertEqual(st_g, 201)
+        self.assertEqual(self._req("DELETE", f"/api/goals/{g_del['id']}", cookie=admin_cookie)[0], 200)
+
+        st_d, d_del, _, _ = self._req("POST", "/api/debts", {"name": "DelDebt", "total": "50.00"}, cookie=admin_cookie)
+        self.assertEqual(st_d, 201)
+        self.assertEqual(self._req("DELETE", f"/api/debts/{d_del['id']}", cookie=admin_cookie)[0], 200)
+
+        st_r, r_del, _, _ = self._req("POST", "/api/recurring", {"name": "DelRec", "tx_type": "expense", "amount": "5.00", "category_id": food["id"], "account_id": bank["id"]}, cookie=admin_cookie)
+        self.assertEqual(st_r, 201)
+        self.assertEqual(self._req("DELETE", f"/api/recurring/{r_del['id']}", cookie=admin_cookie)[0], 200)
+
+        st_c, c_del, _, _ = self._req("POST", "/api/categories", {"name": "DelCat", "kind": "expense"}, cookie=admin_cookie)
+        self.assertEqual(st_c, 201)
+        self.assertEqual(self._req("DELETE", f"/api/categories/{c_del['id']}", cookie=admin_cookie)[0], 200)
+
+        # POST /api/users + MAX_USERS=0 + register load_demo=True
+        os.environ["MAX_USERS"] = "0"
+        st_u_c, u_c, _, _ = self._req(
+            "POST",
+            "/api/users",
+            {"username": "created_by_admin", "password": "Password123", "display_name": "Created"},
+            cookie=admin_cookie,
+        )
+        self.assertEqual(st_u_c, 201)
+        self.assertNotIn("db_filename", u_c)
+        self.assertNotIn("token_version", u_c)
+
+        os.environ["ALLOW_REGISTRATION"] = "1"
+        st_reg_demo, _, demo_cookie_hdr, _ = self._req(
+            "POST",
+            "/api/auth/register",
+            {"username": "demo_user", "password": "Password123", "load_demo": True},
+        )
+        self.assertEqual(st_reg_demo, 201)
+        demo_cookie = demo_cookie_hdr.split(";", 1)[0]
+        self.assertEqual(self._req("POST", "/api/users", {"username": "nope", "password": "Password123"}, cookie=demo_cookie)[0], 403)
+        st_dd, demo_dash, _, _ = self._req("GET", "/api/dashboard", cookie=demo_cookie)
+        self.assertEqual(st_dd, 200)
+        self.assertTrue(demo_dash["has_activity"])
 
 
 if __name__ == "__main__":

@@ -13,11 +13,12 @@ services:
       - DB_PATH=/data/finance.db
       - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
       - APP_PASSWORD=${APP_PASSWORD:-}
-      - ALLOW_REGISTRATION=${ALLOW_REGISTRATION:-1}
+      - ALLOW_REGISTRATION=${ALLOW_REGISTRATION:-0}
       - MAX_USERS=${MAX_USERS:-100}
       - DEFAULT_CURRENCY=${DEFAULT_CURRENCY:-USD}
       - TRUST_PROXY=${TRUST_PROXY:-0}
       - TRUSTED_PROXIES=${TRUSTED_PROXIES:-}
+      - ALLOWED_HOSTS=${ALLOWED_HOSTS:-}
       - QUIET_LOGS=${QUIET_LOGS:-0}
       - TZ=${TZ:-UTC}
 
@@ -34,7 +35,7 @@ services:
         condition: service_healthy
     volumes:
       - zrok_data:/home/ziggy/.zrok
-    command: ["share", "reserved", "${ZROK_TOKEN}", "--headless"]
+    command: ["share", "reserved", "${ZROK_TOKEN:?Set ZROK_TOKEN in .env}", "--headless"]
 
 volumes:
   zrok_data:

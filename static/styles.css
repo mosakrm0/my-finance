@@ -14,7 +14,7 @@
   --text: #000000;
   --text-muted: #4a4a4a;
   --accent: #008000;
-  --accent-strong: #006400;
+  --accent-strong: #005200;
   --accent-soft: #e6f4ea;
   --danger: #b00000;
   --danger-soft: #fde8e8;
@@ -71,6 +71,31 @@ code {
   display: none !important;
 }
 
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.mb-4 { margin-bottom: 4px; }
+.mb-10 { margin-bottom: 10px; }
+.mt-4 { margin-top: 4px; }
+.mt-8 { margin-top: 8px; }
+.mt-10 { margin-top: 10px; }
+.fw-700 { font-weight: 700; }
+.flex-1 { flex: 1; }
+
+.field-heading {
+  font-weight: 700;
+  font-size: 12px;
+}
+
 .muted {
   color: var(--text-muted);
 }
@@ -121,6 +146,7 @@ code {
 }
 
 .win-titlebar-text,
+.modal-head h2,
 .modal-head h3 {
   font-size: 12.5px;
   font-weight: 700;
@@ -631,8 +657,8 @@ textarea:focus {
 }
 
 .text-emerald { color: var(--accent); }
+.tx-summary-bar .text-emerald { color: var(--accent-strong); }
 .text-danger { color: var(--danger); }
-.text-warning { color: var(--warning); }
 .text-info { color: var(--info); }
 
 /* Featured Goal Card */
@@ -1150,6 +1176,12 @@ tbody tr:hover {
 
 .login-card {
   max-width: 420px;
+  max-height: 90vh;
+  overflow-y: auto;
+}
+
+#auth-mode-tabs .btn {
+  flex: 1;
 }
 
 .login-card .form-grid-3 {
@@ -1249,6 +1281,11 @@ tbody tr:hover {
   width: 6px;
   height: 6px;
 }
+
+.win-flag-r { background: #ff0000; }
+.win-flag-g { background: #008000; }
+.win-flag-b { background: #0000ff; }
+.win-flag-y { background: #ffff00; }
 
 .taskbar-sep {
   width: 2px;
@@ -1363,9 +1400,12 @@ tbody tr:hover {
   cursor: pointer;
 }
 
-.start-menu-item:hover {
+.start-menu-item:hover,
+.start-menu-item:focus-visible {
   background: var(--win-title-start);
   color: #ffffff;
+  outline: 1px dotted #ffffff;
+  outline-offset: -2px;
 }
 
 .start-divider {
@@ -1385,6 +1425,7 @@ tbody tr:hover {
   flex-direction: column;
   gap: 6px;
   max-width: calc(100vw - 28px);
+  pointer-events: none;
 }
 
 .toast {
@@ -1394,6 +1435,24 @@ tbody tr:hover {
   box-shadow: 2px 2px 0 rgba(0, 0, 0, 0.6);
   padding: 7px 11px;
   font-size: 12px;
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.toast-close {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  padding: 0 2px;
+  line-height: 1;
+  flex-shrink: 0;
 }
 
 .toast.error {
@@ -1488,6 +1547,12 @@ tbody tr:hover {
     padding: 4px 0;
     border-bottom: 1px dotted #d4d0c8;
     text-align: right;
+    overflow-wrap: anywhere;
+    min-width: 0;
+  }
+  table.responsive-table td > * {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   table.responsive-table td:last-child {
     border-bottom: none;
@@ -1531,6 +1596,19 @@ tbody tr:hover {
   .form-grid-3 {
     grid-template-columns: 1fr;
   }
+  .reg-bills-header {
+    display: none;
+  }
+  .reg-bill-row {
+    grid-template-columns: 1fr;
+    gap: 6px;
+    padding: 6px;
+    background: var(--win-face-alt);
+    box-shadow: var(--bevel-thin-sunken);
+  }
+  .reg-bill-row .reg-remove-bill {
+    justify-self: end;
+  }
   .taskbar-tray {
     display: none;
   }
@@ -1542,9 +1620,21 @@ tbody tr:hover {
 @media (pointer: coarse) {
   .btn,
   .icon-btn,
-  input:not([type="checkbox"]):not([type="radio"]),
+  .seg-btn,
+  .taskbar-item,
+  .start-btn,
+  .start-menu-item,
+  input:not([type="checkbox"]):not([type="radio"]):not([type="color"]),
   select {
     min-height: 36px;
+  }
+  .win-ctrl-btn,
+  .rule-tag button {
+    width: auto;
+    height: auto;
+    min-width: 36px;
+    min-height: 36px;
+    padding: 4px 8px;
   }
 }
 
@@ -1553,8 +1643,17 @@ tbody tr:hover {
     background: #ffffff;
     color: #000000;
   }
+  .desktop-stage,
+  .app-shell,
+  .tab-panel.active {
+    display: block;
+    min-height: auto;
+  }
   .desktop-stage {
     padding: 0;
+  }
+  .tab-panel.active > * + * {
+    margin-top: 12px;
   }
   .win-window {
     box-shadow: none;
@@ -1568,7 +1667,10 @@ tbody tr:hover {
   .toast-container,
   .modal-backdrop,
   .login-overlay,
-  .btn {
+  .btn,
+  .icon-btn,
+  .rule-tag button,
+  .actions-cell {
     display: none !important;
   }
   .card,

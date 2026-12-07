@@ -4,7 +4,7 @@ A zero-dependency, multi-user, multi-currency self-hosted Personal Finance web a
 
 ## Features
 - **Exact Fixed-Point Precision**: Stores all monetary amounts internally as exact integer milli-units (`1 major unit = 1000 units`), supporting 0-decimal (`JPY`, `KRW`), 2-decimal (`USD`, `EUR`, `GBP`, ...), and 3-decimal (`JOD`, `KWD`, `BHD`, `OMR`) currencies with zero floating-point drift.
-- **Multi-User Isolation**: Every user signs in to an isolated per-user SQLite database (`users/<username>.db`) managed through a central `users.db` registry, with first-run web setup or optional `APP_PASSWORD` bootstrap.
+- **Multi-User Isolation**: The initial admin ledger uses `DB_PATH` (`data/finance.db` by default), while additional registered users receive isolated per-user SQLite databases (`users/<username>.db` under `DB_PATH`'s directory) managed through a central `users.db` registry, with first-run web setup or optional `APP_PASSWORD` bootstrap.
 - **Overview & Interactive SVG Charts**: Income vs. expenses bar chart, category spending donut, budget utilization bars, net savings trend line, and featured goal progress.
 - **Transaction Ledger**: Track expenses, income, and account-to-account transfers with live keyword auto-categorization, filtering, account reconciliation, and CSV/JSON export.
 - **Flexible Monthly Budgets**: Set default templates or month-specific category overrides with 80% warning and 100% exceeded alerts, plus one-click syncing from recurring bills.
@@ -19,6 +19,13 @@ A zero-dependency, multi-user, multi-currency self-hosted Personal Finance web a
 Requires **Python 3.11+** (tested on Python 3.13) with **zero external packages**:
 
 ```bash
+python3 app.py
+```
+
+Note: `.env` is loaded automatically by Docker Compose, whereas local `python3` invocations do not read `.env` automatically—export variables first if you use one:
+
+```bash
+set -a; source .env; set +a
 python3 app.py
 ```
 
@@ -49,11 +56,12 @@ The service binds to `127.0.0.1:8085` on the host by default (`HOST=0.0.0.0` ins
 | `DB_PATH` | `./data/finance.db` | Primary admin SQLite database path (`/data/finance.db` in Docker) |
 | `ADMIN_USERNAME` | `admin` | Username used when bootstrapping with `APP_PASSWORD` |
 | `APP_PASSWORD` | *(empty)* | Optional initial admin password (min 8 chars). Leave empty for first-run web setup |
-| `ALLOW_REGISTRATION` | `1` | `1`/`true`/`yes`/`on` allows public self-registration; `0`/`false`/`no`/`off` restricts user creation to admins |
+| `ALLOW_REGISTRATION` | `0` | `0`/`false`/`no`/`off` restricts user creation to admins (default); set to `1`/`true`/`yes`/`on` to opt in to public self-registration |
 | `MAX_USERS` | `100` | Maximum number of registered users (`0` = unlimited) |
 | `DEFAULT_CURRENCY` | `USD` | Default ISO currency code for newly created ledgers |
 | `TRUST_PROXY` | `0` | Set to `1` only behind a trusted reverse proxy setting `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Proto` |
-| `TRUSTED_PROXIES` | *(empty)* | Optional comma-separated CIDRs/IPs trusted as proxies in addition to loopback (`127.0.0.0/8`, `::1`) and RFC1918 ranges |
+| `TRUSTED_PROXIES` | *(empty)* | Optional comma-separated CIDRs/IPs trusted as proxies; when set, overrides (narrows) the default loopback (`127.0.0.0/8`, `::1`) and RFC1918 proxy list |
+| `ALLOWED_HOSTS` | *(empty)* | Optional comma-separated list of allowed `Host` header hostnames (e.g. `finance.example.com`) when behind a reverse proxy |
 | `QUIET_LOGS` | `0` | Set to `1` to suppress per-request HTTP access logs |
 | `TZ` | `UTC` | Container timezone for dates and monthly rollups |
 | `ZROK_TOKEN` | *(empty)* | Reserved `zrok` share token when using `docker compose --profile zrok` |
@@ -63,8 +71,8 @@ The service binds to `127.0.0.1:8085` on the host by default (`HOST=0.0.0.0` ins
 ## 4. Exposing Online Safely
 
 When sharing an instance online:
-1. Run behind an HTTPS-terminating reverse proxy (Caddy, Nginx, Cloudflare Tunnel, or `zrok`) and set `TRUST_PROXY=1` so `Secure` session cookies, HSTS headers, and client IP rate limiting work accurately.
-2. Decide whether public signups should be open (`ALLOW_REGISTRATION=1`, bounded by `MAX_USERS`) or invite-only (`ALLOW_REGISTRATION=0`).
+1. Run behind an HTTPS-terminating reverse proxy (Caddy, Nginx, Cloudflare Tunnel, or `zrok`), set `TRUST_PROXY=1`, and optionally restrict `ALLOWED_HOSTS` (and `TRUSTED_PROXIES` if needed) so `Secure` session cookies, HSTS headers, and client IP rate limiting work accurately.
+2. Decide whether user creation should remain invite-only (the default `ALLOW_REGISTRATION=0`) or opt in to public signups (`ALLOW_REGISTRATION=1`, bounded by `MAX_USERS`).
 3. If using Docker `openziti/zrok`, create the external `zrok_data` volume, enable your `zrok` environment once, and reserve your public share:
    ```bash
    docker volume create zrok_data
