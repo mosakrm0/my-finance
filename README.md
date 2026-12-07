@@ -1,4 +1,5 @@
-# myfinance — Personal Finance & Wealth Planner
+Find it here: https://myfinance.share.zrok.io/
+# myfinance  Personal Finance & Wealth Planner
 
 A zero-dependency, multi-user, multi-currency self-hosted Personal Finance web application built with **Python 3.13 + SQLite + vanilla HTML/CSS/SVG** in a Classic Windows 95 desktop UI.
 
